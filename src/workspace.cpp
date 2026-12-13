@@ -116,11 +116,11 @@ std::string read_at(int fd, std::size_t offset, std::size_t limit) {
     return data;
 }
 
-std::string chat_title(std::string_view message) {
+std::string message_title(std::string_view message, int word_limit) {
     std::istringstream words{std::string(message)};
     std::string title;
     std::string word;
-    for (int count = 0; count < 20 && title.size() < 190 && words >> word; ++count) {
+    for (int count = 0; count < word_limit && title.size() < 190 && words >> word; ++count) {
         for (char& c : word) {
             if (c == '/' || c == '\\' || static_cast<unsigned char>(c) < ' ' || c == '\x7f') {
                 c = '_';
@@ -351,8 +351,14 @@ void Workspace::append(const fs::path& path, std::string_view content) const {
 }
 
 void Workspace::record(std::string_view role, std::string_view message) const {
-    const auto filename = std::format("{}-{}-{}.txt", timestamp(), role, chat_title(message));
-    write(fs::path(".work/control") / filename, std::string(message) + (message.ends_with('\n') ? "" : "\n"));
+    const fs::path control = ".work/control";
+    if (role == "thought") {
+        const auto filename = std::format("thought_{}_{}_{}.txt", message_title(message, 10), timestamp(), ::getpid());
+        write(control / filename, message);
+        return;
+    }
+    const auto filename = std::format("{}-{}-{}.txt", timestamp(), role, message_title(message, 20));
+    write(control / filename, std::string(message) + (message.ends_with('\n') ? "" : "\n"));
 }
 
 CommandResult Workspace::execute(const std::string& command) const {
@@ -362,6 +368,11 @@ CommandResult Workspace::execute(const std::string& command) const {
     File input(::open("/dev/null", O_RDONLY | O_CLOEXEC));
     if (file.get() < 0 || input.get() < 0) {
         fail("Prepare command input and log");
+    }
+    const auto stderr_temporary = log.filename().string() + ".stderr.tmp";
+    File stderr_file(::openat(directory.get(), stderr_temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    if (stderr_file.get() < 0 || ::unlinkat(directory.get(), stderr_temporary.c_str(), 0) < 0) {
+        fail("Prepare command stderr capture");
     }
     const auto shell_header = "$ " + command + "\n";
     write_all(file.get(), shell_header);
@@ -390,7 +401,7 @@ CommandResult Workspace::execute(const std::string& command) const {
         fail("Start command");
     }
     if (child == 0) {
-        if (::dup2(file.get(), STDOUT_FILENO) < 0 || ::dup2(file.get(), STDERR_FILENO) < 0 ||
+        if (::dup2(stderr_file.get(), STDERR_FILENO) < 0 || ::dup2(file.get(), STDOUT_FILENO) < 0 ||
             ::dup2(input.get(), STDIN_FILENO) < 0 || ::setpgid(0, 0) < 0 ||
             ::chdir(root_.c_str()) < 0 || ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
             ::syscall(SYS_landlock_restrict_self, rules.get(), 0) < 0) {
@@ -404,11 +415,31 @@ CommandResult Workspace::execute(const std::string& command) const {
     }
     const auto status = wait_for_command(child);
     constexpr std::size_t inline_limit = 8 * 1024;
-    auto output = read_at(file.get(), shell_header.size(), inline_limit + 1);
-    if (output.size() > inline_limit) {
-        return {log, status, std::nullopt};
+    auto stdout_output = read_at(file.get(), shell_header.size(), inline_limit + 1);
+    auto stderr_output = read_at(stderr_file.get(), 0, inline_limit + 1);
+    if (!stderr_output.empty()) {
+        if (::lseek(file.get(), 0, SEEK_END) < 0) {
+            fail("Append stderr to command log");
+        }
+        write_all(file.get(), "\n[stderr]\n");
+        write_all(file.get(), stderr_output);
     }
-    return {log, status, std::move(output)};
+    if (stderr_output.size() > inline_limit) {
+        auto offset = stderr_output.size();
+        while (true) {
+            const auto chunk = read_at(stderr_file.get(), offset, 64 * 1024);
+            if (chunk.empty()) {
+                break;
+            }
+            write_all(file.get(), chunk);
+            offset += chunk.size();
+        }
+        stderr_output.resize(inline_limit);
+    }
+    if (stdout_output.size() > inline_limit) {
+        stdout_output.clear();
+    }
+    return {status, std::move(stdout_output), std::move(stderr_output)};
 }
 
 }  // namespace my

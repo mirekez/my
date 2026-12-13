@@ -59,9 +59,10 @@ std::string chatgpt_url(const fs::path& config) {
 }
 
 Credentials load_credentials(const fs::path& codex_home) {
-    std::ifstream auth_file(codex_home / "auth.json");
+    const auto auth_path = codex_home / "auth.json";
+    std::ifstream auth_file(auth_path);
     if (!auth_file) {
-        throw std::runtime_error("Could not open .codex/auth.json in the launch directory");
+        throw std::runtime_error("Could not open Codex credentials at " + auth_path.string());
     }
     const auto auth = Json::parse(auth_file, nullptr, false);
     if (!auth.is_object()) {

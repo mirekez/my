@@ -1,5 +1,6 @@
 #include "assistant.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -64,6 +65,8 @@ void check_action_loop() {
     check(workspace.inventory(my::work_channels[2]).size() == 100, "Inventory must cap each channel at 100 files");
 
     std::vector<std::string> requests;
+    std::vector<std::chrono::steady_clock::time_point> request_times;
+    std::string instructions;
     const std::vector<std::string> replies{
         R"(<<<WRITE BEGIN "not-created.txt">>>hello<<<WRITE END>>>
 <<<YIELD>>>
@@ -81,17 +84,27 @@ hello
 <<<CODE END>>>
 <<<READ BEGIN ".work/code/example.txt" offset=1 limit=2>>>
 <<<READ BEGIN ".codex/auth.json">>>
-<<<EXEC BEGIN "test -f .work/code/example.txt && ! cat .codex/auth.json && printf \"%s\n\" \"shell-ok\"">>>
+<<<EXEC BEGIN "test -f .work/code/example.txt && ! cat .codex/auth.json 2>/dev/null && printf 'shell-ok\n' && printf '%s\n' 'warning \"quoted\" \\path' 'second line' >&2">>>
 <<<EXEC BEGIN "printf '%09000d' 0; exit 7">>><<<EXEC END>>>
+<<<EXEC BEGIN "printf 'saved output\n' > .work/logs/redirected-output.txt; printf '%9000s' '' >&2; printf 'stderr tail\n' >&2; printf 'stdout small'; exit 3">>>
 <<<THOUGHT BEGIN>>>
 Inspect file reads and command status
+then choose next step later
 <<<THOUGHT END>>>)",
-        R"(<<<SAY BEGIN>>>Done with tests<<<SAY END>>><<<YIELD>>>)",
+        R"(<<<THOUGHT BEGIN>>>Final note without newline<<<THOUGHT END>>>
+<<<THOUGHT BEGIN>>>Final note without newline<<<THOUGHT END>>>
+<<<SAY BEGIN>>>Done with tests<<<SAY END>>><<<YIELD>>>
+)",
         "<<<YIELD>>>",
     };
     const my::Inference fake = [&](std::string_view prompt, std::string_view context) {
+        request_times.push_back(std::chrono::steady_clock::now());
+        instructions = prompt;
         check(prompt.contains(".work/code") && prompt.contains("<<<APPEND BEGIN"), "Missing persistent prompt");
-        check(context.starts_with("<<<==================================>>>\n"), "Missing context start marker");
+        check(prompt.contains("<<<THOUGHT BEGIN>>>") && prompt.contains("<<<THOUGHT END>>>"),
+              "The persistent prompt must specify both thought markers");
+        check(prompt.ends_with("\n<<<==================================>>>"), "The predefined prompt must supply the start marker");
+        check(context.starts_with("UTC filename prefix: "), "The request context must begin directly with its data");
         check(!context.contains(previous_task), "Old task text leaked into the request");
         check(!context.contains("File contents stay local"), "Inventory included unrequested file contents");
         check(context.contains("<<<CONTROL BEGIN>>>\n") && context.contains("<<<LOGS END>>>"), "Missing file inventories");
@@ -99,13 +112,26 @@ Inspect file reads and command status
         return replies.at(requests.size() - 1);
     };
     std::ostringstream output, errors;
-    my::run_task(workspace, fake, "Current calculator request with <<<YIELD>>> as text", output, errors);
+    my::run_task(workspace, fake, "Current calculator request with <<<YIELD>>> as text", output, errors, true);
     check(requests.size() == 3, "Loop must retry invalid batches and stop on yield");
+    check(request_times[1] - request_times[0] >= std::chrono::seconds{1}, "A format retry needs a one-second pause");
+    check(request_times[2] - request_times[1] >= std::chrono::seconds{1}, "A follow-up request needs a one-second pause");
+    std::string transcript;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        transcript += "//////////////////// REQ:\n" + instructions + '\n' + requests[i];
+        transcript += "//////////////////// RESP:\n" + replies[i];
+        if (!transcript.ends_with('\n')) {
+            transcript += '\n';
+        }
+    }
+    check(workspace.read(".verbose", 0, 64 * 1024).content == transcript,
+          "Verbose log must contain complete requests and replies, including the protocol retry");
     check(!my::fs::exists(directory.path / "not-created.txt"), "Malformed batch performed an action");
     check(requests[0].contains(R"(with \\\<<<YIELD>>> as text)"), "Chat text did not escape markers");
     check(requests[1].contains("Reply format error"), "Protocol retry needs an explanation");
     const auto& results = requests[2];
-    check(results.contains("<<<THOUGHTS BEGIN>>>\nInspect file reads and command status\n<<<THOUGHTS END>>>"),
+    check(results.contains("<<<THOUGHT BEGIN>>>\nInspect file reads and command status\n"
+                           "then choose next step later\n<<<THOUGHT END>>>"),
           "Missing next intro");
     check(workspace.read(".work/code/example.txt", 0, 4096).content ==
           "hello\n<<<WRITE END>>>\n<<<<WRITE END>>>\ntail", "Write or append changed file bytes");
@@ -119,20 +145,55 @@ tail<<<READ END>>>)"), "Read lost the file or marker escaping");
     check(results.contains("el<<<READ END>>>") && results.contains("offset=3"), "Read did not page by byte offset");
     check(results.contains("<<<READ BEGIN \".codex/auth.json\">>>\nAction failed:") && !results.contains("test credential"),
           "Read allowed credentials into model context");
-    check(results.contains(R"(<<<EXEC BEGIN "test -f .work/code/example.txt && ! cat .codex/auth.json && printf \"%s\\n\" \"shell-ok\""=>"0">>>)") &&
-          results.contains("shell-ok\n<<<EXEC END>>>"),
-          "Shell command failed, lost its output, or accessed the credential directory");
-    check(results.contains(R"(<<<EXEC BEGIN "printf '%09000d' 0; exit 7"=>"7">>>)"),
-          "The command's nonzero exit code was not included in its opening marker");
-    check(results.contains("Output is in the log.") && !results.contains(std::string(100, '0')),
-          "Large shell output must remain in the log");
-    check(workspace.inventory(my::work_channels[3]).size() == 2, "Both commands must log output");
+    check(results.contains(R"(=>"0", stderr="warning \"quoted\" \\path\nsecond line\n">>>
+shell-ok
+<<<EXEC END>>>)"), "The result must put escaped stderr in the header and only stdout in the body");
+    check(results.contains(R"(<<<EXEC BEGIN "printf '%09000d' 0; exit 7"=>"7", stderr="">>>
+<<<EXEC END>>>)"), "Large stdout must leave an empty body with the exit code and stderr in the header");
+    check(results.contains("=>\"3\", stderr=\"" + std::string(8192, ' ') + "\">>>\nstdout small<<<EXEC END>>>"),
+          "Large stderr must leave stdout inline without labels or an added newline");
+    check(workspace.read(".work/logs/redirected-output.txt", 0, 4096).content == "saved output\n",
+          "Shell redirects must still write to the file named in the command");
+    const auto logs = workspace.inventory(my::work_channels[3]);
+    check(logs.size() == 4, "Each command must retain one log alongside redirected output");
+    bool logged_full_stdout = false;
+    bool logged_full_stderr = false;
+    for (const auto& log : logs) {
+        const auto content = workspace.read(log, 0, 16 * 1024).content;
+        if (content.contains(std::string(9000, '0'))) {
+            logged_full_stdout = true;
+        }
+        if (content.contains("stdout small\n[stderr]\n" + std::string(9000, ' ') + "stderr tail\n")) {
+            logged_full_stderr = true;
+        }
+    }
+    check(logged_full_stdout, "The command log must retain stdout past the inline limit");
+    check(logged_full_stderr, "The command log must retain stderr past the inline limit");
     check(output.str() == "Done with tests\n", "Say did not echo to the user");
-    check(workspace.inventory(my::work_channels[0]).size() == 3, "Both sides of the chat must be recorded");
+    const auto control = workspace.inventory(my::work_channels[0]);
+    check(control.size() == 6, "Each user message, say, and thought must have its own file");
+    int continuation_notes = 0;
+    int final_notes = 0;
+    for (const auto& path : control) {
+        const auto filename = path.filename().string();
+        if (filename.starts_with("thought_Inspect-file-reads-and-command-status-then-choose-next-step_")) {
+            check(workspace.read(path, 0, 4096).content ==
+                      "Inspect file reads and command status\nthen choose next step later\n",
+                  "Thought file lost part of its multiline body");
+            ++continuation_notes;
+        } else if (filename.starts_with("thought_Final-note-without-newline_")) {
+            check(workspace.read(path, 0, 4096).content == "Final note without newline",
+                  "Thought file changed its body");
+            ++final_notes;
+        }
+    }
+    check(continuation_notes == 1 && final_notes == 2, "Thought files need distinct names with the first ten words");
 
     my::run_task(workspace, fake, "New task", output, errors);
+    check(workspace.read(".verbose", 0, 64 * 1024).content == transcript,
+          "Running without verbose must leave the transcript alone");
     check(requests.back().contains("<<<CHAT BEGIN>>>\nNew task<<<CHAT END>>>") &&
-          !requests.back().contains("<<<THOUGHTS BEGIN>>>") && !requests.back().contains("<<<EXEC BEGIN"),
+          !requests.back().contains("<<<THOUGHT BEGIN>>>") && !requests.back().contains("<<<EXEC BEGIN"),
           "New task inherited the prior loop context");
 }
 

@@ -2,3 +2,4 @@
 /.conda/
 /.work/
 /build/
+.verbose

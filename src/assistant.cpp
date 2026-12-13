@@ -1,10 +1,12 @@
 #include "assistant.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <format>
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace my {
@@ -16,35 +18,44 @@ constexpr std::size_t default_read_bytes = 64 * 1024;
 constexpr std::size_t maximum_read_bytes = 256 * 1024;
 
 constexpr std::string_view instructions = R"(You are "my", a local coding assistant. Follow current_task.
-This work request contains all details after a START marker: "<<<==================================>>>":
-1. current work description from user between markers: <<<CHAT BEGIN>>> <<<CHAT END>>>
-2. some portion of previous request answer, marked as <<<THOUGHTS BEGIN>>> <<<THOUGHTS END>>> in both directions
-3. requested files contents, use markers: <<<READ BEGIN "path/filename">>>
-4. requested commands answers, each between markers <<<EXEC BEGIN "bash command text"=>"return code">>> <<<EXEC END>>>
-Use the following markers (as many as you need) in your answer according to your needs to fulfill a request inside CHAT marker.
-1. overwrite files contents with markers <<<WRITE BEGIN "path/filename">>> <<<WRITE END>>>
-2. append files contents with markers <<<APPEND BEGIN "path/filename">>> <<<APPEND END>>>
-3. execute bash commands with markers <<<EXEC BEGIN "bash command text">>>
-4. preserve your on-fly thoughts, top level TODO plan and fix what you already done with markers <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
-5. say something to user in chat with marker <<<SAY BEGIN>>> <<<SAY END>>>
-6. yield control to the user (stop work loop) when you think task is finished or there is a question or uncertainty: <<<YIELD>>>
-You should use the following folders with files containing results of work:
-1. .work/control/ - for writing files with chat from user and answers to him, dont write full sources, large parts or full logs directly here
-2. .work/code/ - save here temporary found, grepped, generated or selected code fragments during the work which are not deliveder source code parts
-3. .work/knowledge/ - save here only knowledge and experience about the project and decision making, as well as any research results/details/conclusions
-4. .work/logs/ - place for logs or their filtered, grepped, found fragments or output directly produced by commands (if expected not small enough to include in EXEC marker)
-Each request to you contains list of last 100 file names contained in each folder in markers, you can request them by need:
+This work request contains all following types of details after a START marker: "<<<==================================>>>" (see it later in text):
+1. current work description from user is between markers <<<CHAT BEGIN>>> <<<CHAT END>>>
+2. some portion of previous response, marked as <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
+3. requested files contents in <<<READ BEGIN "path/filename">>><<<READ END>>>
+4. requested executions stdout output, each between markers <<<EXEC BEGIN "bash command text"=>"return code", stderr="stderr output">>> <<<EXEC END>>>
+Use the following command markers (as many as you need) in your answer according to your needs to fulfill the work request inside CHAT marker.
+1. overwrite files contents with: <<<WRITE BEGIN "path/filename">>> <<<WRITE END>>>
+2. request reading of files contents: <<<READ BEGIN "path/filename">>>
+3. append files contents: <<<APPEND BEGIN "path/filename">>> <<<APPEND END>>>
+4. run bash execs with: <<<EXEC BEGIN "bash command text">>>
+5. preserve your on-fly thoughts, top level TODO plan and what you already done with markers <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
+6. say something to user in chat with marker <<<SAY BEGIN>>> <<<SAY END>>>
+7. yield control to the user (stop work loop) when you think task is finished or there is a question or uncertainty: <<<YIELD>>>
+You should use the following folders with files representing independent channels containing intermediate results of work (to be selectively requested in context later):
+1. .work/control/ - for files with chat messages from user and answers to him and model thoughts, you can only read, assistent writes chat and thoughts there itself
+2. .work/code/ - save here temporary, found, grepped, generated or selected source code fragments during work (which are not delivered source code yet) - you can use them later
+3. .work/knowledge/ - save here long-term knowledge, experience and findings about the project and decision making, as well as any deep research results/details/conclusions
+4. .work/logs/ - place for logs or their filtered, grepped or found fragments or output directly produced by commands (if expected text is not small enough to include in EXEC marker)
+Each request to you contains list of last 100 .work/... file names in the following markers (with path from project dir):
  <<<CONTROL BEGIN>>> <<<CONTROL END>>>,
  <<<CODE BEGIN>>> <<<CODE END>>>,
  <<<KNOWLEDGE BEGIN>>> <<<KNOWLEDGE END>>>,
  <<<LOGS BEGIN>>> <<<LOGS END>>>.
-Using these markers in answer to that request you need to list all required files to see for next step of work (each filename in separate marker).
-You create these files so use filenames containing purpose and idea of each file and contents hint to find needed files easier then.
-Preceed each file name with short timestamp when create.
-Open files only when relevant. Never access .codex/ folder.
-Dont forget to preserve your top level plan and findings in THOUGHTS markers but more detailed research results better store in files in .work/knowledge/ folder.
+Select only which of these files you really need to see in the next request (each filename in separate marker). Use READ markers to request required files (with path from project dir).
+When you create these files (except control) use filenames containing the purpose and idea of the file and also a hint to contents (to find files easier then, also preceed each file name with short timestamp when create).
+Also you should create source files or any other files you need inside current workdir, just use WRITE/APPEND command to write its contents or you can ask to read several prepared
+.work/code/... or .work/knowledge/... files before you're ready to WRITE/APPEND full source file. If you need to apply a patch you can WRITE only patch and then EXEC patching command.
+Never access .codex/ folder.
+Dont forget to preserve your top level plan, tactics, checklist and findings in THOUGHT markers in response.
+Save long (more than 3 lines) detailed research results and long-term strategic knowledge in separate files in .work/knowledge/ folder with good hint names as explained before.
+Be responsible for removing long-term knowledge and expertise from .work/knowledge/ when you see that this knowledge is outdated, wrong or contradicts current inputs/thoughts.
+When you read and study existing source code or other files - produce an 5% text compression of it containing all main functions names and syntax and compressed description and
+save it into a preview file in .work/code/timestamp_path_echoed_to_source_filename_preview_short_resume_of_file to use this resume later instead of re-analysing of the whole file.
+When you change source file dont forget to update preview file.
+Each time you're understanding relation between several blocks/modules/sources - write architecture preview text in .work/knowledge/timestamp_architecture_knowledge_description.
+When you see that some part is successfully finished - add conclusion to THOUGHT. If you see some attempt is failed - add conclustions to THOUGHT together with ideas how to retry.
 Assistent will replace any <<< sequence in applied file/text body with \\\<<< and if you want to send this sequence inside body you can echo <<< with \\\ too.
-Read returns marked file text with its path; optional byte offset and limit support paging. Bash runs from the workspace root and returns the exit status and a log path.
+Each parameter in " " quotes escapes " or \ with \.
 Do next portion of work described after START marker now and be ready for next request to you with results if you dont answer <<<YIELD>>>.
 <<<==================================>>>)";
 
@@ -60,9 +71,19 @@ std::string_view trim(std::string_view text) {
     return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
 
-std::string quote(std::string_view value) {
+std::string quote(std::string_view value, bool single_line = false) {
     std::string text = "\"";
     for (char c : value) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (single_line && (byte < ' ' || byte == 0x7f)) {
+            switch (c) {
+            case '\n': text += "\\n"; break;
+            case '\r': text += "\\r"; break;
+            case '\t': text += "\\t"; break;
+            default: text += std::format("\\x{:02x}", byte); break;
+            }
+            continue;
+        }
         if (c == '"' || c == '\\') {
             text += '\\';
         }
@@ -263,8 +284,7 @@ std::vector<Action> parse_actions(std::string_view text) {
         } else if (tag == "EXEC BEGIN") {
             actions.push_back({Kind::execute, take_argument(marker), {}});
             optional_end(text, "EXEC");
-        } else if ((tag == "SAY BEGIN" || tag == "THOUGHT BEGIN" || tag == "THOUGHTS BEGIN") &&
-                   !marker.argument) {
+        } else if ((tag == "SAY BEGIN" || tag == "THOUGHT BEGIN") && !marker.argument) {
             const auto name = tag.substr(0, tag.find(' '));
             actions.push_back({name == "SAY" ? Kind::say : Kind::thought, {}, take_body(text, name)});
         } else if (tag == "YIELD" && !marker.argument) {
@@ -306,15 +326,13 @@ void append_escaped(std::string& text, std::string_view body) {
 
 void append_block(std::string& text, std::string_view name, std::string_view body,
                   std::optional<std::string_view> argument = std::nullopt,
-                  std::optional<int> exit_status = std::nullopt) {
+                  std::string_view header_suffix = {}) {
     text += std::format("<<<{} BEGIN", name);
     if (argument) {
         text += ' ';
         text += quote(*argument);
     }
-    if (exit_status) {
-        text += std::format("=>\"{}\"", *exit_status);
-    }
+    text.append(header_suffix);
     text += ">>>\n";
     append_escaped(text, body);
     text += std::format("<<<{} END>>>\n", name);
@@ -326,10 +344,10 @@ struct Step {
 };
 
 std::string request_context(const Workspace& workspace, std::string_view task, const Step& previous) {
-    auto context = std::format("{}\nUTC filename prefix: {}\n", start_marker, timestamp());
+    auto context = std::format("UTC filename prefix: {}\n", timestamp());
     append_block(context, "CHAT", task);
     if (!previous.thoughts.empty()) {
-        append_block(context, "THOUGHTS", previous.thoughts);
+        append_block(context, "THOUGHT", previous.thoughts);
     }
     context += previous.results;
     for (const auto& channel : work_channels) {
@@ -366,13 +384,9 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
     }
     case Kind::execute: {
         const auto command = workspace.execute(action.argument);
-        auto body = std::format("Log: {}\n", quote(command.log.string()));
-        if (!command.output) {
-            body += "Output is in the log. Use a READ marker to request it.\n";
-        } else if (!command.output->empty()) {
-            body += "Output:\n" + *command.output;
-        }
-        append_block(next.results, "EXEC", body, action.argument, command.exit_status);
+        const auto header_suffix = std::format("=>\"{}\", stderr={}", command.exit_status,
+                                               quote(command.stderr_output, /*single_line=*/true));
+        append_block(next.results, "EXEC", command.stdout_output, action.argument, header_suffix);
         break;
     }
     case Kind::say:
@@ -384,6 +398,7 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
         if (!next.thoughts.ends_with('\n')) {
             next.thoughts += '\n';
         }
+        workspace.record("thought", action.content);
         break;
     case Kind::yield:
         break;
@@ -393,7 +408,7 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
 }  // namespace
 
 void run_task(const Workspace& workspace, const Inference& infer, const std::string& task,
-              std::ostream& output, std::ostream& errors) {
+              std::ostream& output, std::ostream& errors, bool verbose) {
     workspace.record("user", task);
     Step previous;
     for (int step = 0; step < 32; ++step) {
@@ -401,7 +416,18 @@ void run_task(const Workspace& workspace, const Inference& infer, const std::str
         std::string correction;
         std::vector<Action> actions;
         for (int retry = 0; actions.empty(); ++retry) {
-            const auto reply = infer(instructions, context + correction);
+            if (step != 0 || retry != 0) {
+                std::this_thread::sleep_for(std::chrono::seconds{1});
+            }
+            const auto request = context + correction;
+            if (verbose) {
+                workspace.append(".verbose", std::format("//////////////////// REQ:\n{}\n{}", instructions, request));
+            }
+            const auto reply = infer(instructions, request);
+            if (verbose) {
+                workspace.append(".verbose", std::format("//////////////////// RESP:\n{}{}", reply,
+                                                          reply.ends_with('\n') ? "" : "\n"));
+            }
             try {
                 actions = parse_actions(reply);
             } catch (const ProtocolError& error) {

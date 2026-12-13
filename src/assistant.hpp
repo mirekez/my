@@ -29,9 +29,9 @@ struct FilePage {
 };
 
 struct CommandResult {
-    fs::path log;
     int exit_status;
-    std::optional<std::string> output;
+    std::string stdout_output;
+    std::string stderr_output;
 };
 
 class Workspace {
@@ -68,6 +68,6 @@ private:
 using Inference = std::function<std::string(std::string_view, std::string_view)>;
 
 void run_task(const Workspace& workspace, const Inference& infer, const std::string& task,
-              std::ostream& output, std::ostream& errors);
+              std::ostream& output, std::ostream& errors, bool verbose = false);
 
 }  // namespace my
