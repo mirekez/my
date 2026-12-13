@@ -25,7 +25,8 @@ This work request contains all following types of details after a START marker: 
 4. requested executions stdout output, each between markers <<<EXEC BEGIN "bash command text"=>"return code", stderr="stderr output">>> <<<EXEC END>>>
 Use the following command markers (as many as you need) in your answer according to your needs to fulfill the work request inside CHAT marker.
 1. overwrite files contents with: <<<WRITE BEGIN "path/filename">>> <<<WRITE END>>>
-2. request reading of files contents: <<<READ BEGIN "path/filename">>>
+2. request reading of files contents: <<<READ BEGIN "path/filename" size="32768" page="N" offset="MMMM">>>
+   READ returns up to size bytes starting at offset + page * size. The page is zero-based. The defaults are size=65536, page=0, and offset=0.
 3. append files contents: <<<APPEND BEGIN "path/filename">>> <<<APPEND END>>>
 4. run bash execs with: <<<EXEC BEGIN "bash command text">>>
 5. preserve your on-fly thoughts, top level TODO plan and what you already done with markers <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
@@ -49,9 +50,10 @@ Never access .codex/ folder.
 Dont forget to preserve your top level plan, tactics, checklist and findings in THOUGHT markers in response.
 Save long (more than 3 lines) detailed research results and long-term strategic knowledge in separate files in .work/knowledge/ folder with good hint names as explained before.
 Be responsible for removing long-term knowledge and expertise from .work/knowledge/ when you see that this knowledge is outdated, wrong or contradicts current inputs/thoughts.
-When you read and study existing source code or other files - produce an 5% text compression of it containing all main functions names and syntax and compressed description and
+When you read and study existing source code or other files larger than 1kB - produce an 5% text compression of it containing all main functions names and syntax and compressed description and
 save it into a preview file in .work/code/timestamp_path_echoed_to_source_filename_preview_short_resume_of_file to use this resume later instead of re-analysing of the whole file.
-When you change source file dont forget to update preview file.
+When you change source file dont forget to update preview file. Use size and page parameters of READ command marker when you really need to read a very large file or avoid limit or use paging.
+When you need to check something in logs - check their size first and prefer grepping/rg until you sure you've got small enough output or you really need to see large log file.
 Each time you're understanding relation between several blocks/modules/sources - write architecture preview text in .work/knowledge/timestamp_architecture_knowledge_description.
 When you see that some part is successfully finished - add conclusion to THOUGHT. If you see some attempt is failed - add conclustions to THOUGHT together with ideas how to retry.
 Assistent will replace any <<< sequence in applied file/text body with \\\<<< and if you want to send this sequence inside body you can echo <<< with \\\ too.
@@ -132,7 +134,7 @@ Marker take_marker(std::string_view& text) {
                 text = suffix.substr(3);
                 return {tag, std::move(argument), {}};
             }
-            if (tag == "READ BEGIN" && (suffix.starts_with("offset=") || suffix.starts_with("limit="))) {
+            if (tag == "READ BEGIN") {
                 const auto closing = suffix.find(">>>");
                 if (closing != std::string_view::npos) {
                     text = suffix.substr(closing + 3);
@@ -203,27 +205,54 @@ struct Action {
 };
 
 void read_options(Action& action, std::string_view options) {
+    std::optional<std::size_t> size;
+    std::optional<std::size_t> page;
+    std::optional<std::size_t> offset;
     while (!options.empty()) {
         const auto space = options.find_first_of(" \t\r\n");
         const auto option = options.substr(0, space);
         const auto equal = option.find('=');
         const auto key = option.substr(0, equal);
-        if (equal == std::string_view::npos || (key != "offset" && key != "limit")) {
-            throw ProtocolError("Use offset=N and limit=N after the quoted read path");
+        if (equal == std::string_view::npos) {
+            throw ProtocolError("Use size=\"N\", page=\"N\", or offset=\"N\" after the quoted read path");
         }
-        const auto number = option.substr(equal + 1);
+        std::optional<std::size_t>* field;
+        if (key == "size" || key == "limit") {
+            field = &size;
+        } else if (key == "page") {
+            field = &page;
+        } else if (key == "offset") {
+            field = &offset;
+        } else {
+            throw ProtocolError("Unknown READ option: " + std::string(key));
+        }
+        if (field->has_value()) {
+            throw ProtocolError("Duplicate READ option: " + std::string(key));
+        }
+        auto number = option.substr(equal + 1);
+        if (number.size() >= 2 && number.starts_with('"') && number.ends_with('"')) {
+            number.remove_prefix(1);
+            number.remove_suffix(1);
+        }
         std::size_t value{};
         const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), value);
         if (error != std::errc{} || end != number.data() + number.size()) {
-            throw ProtocolError("Read offset and limit must be byte counts");
+            throw ProtocolError("READ option " + std::string(key) + " must be a nonnegative integer");
         }
-        (key == "offset" ? action.offset : action.limit) = value;
+        *field = value;
         options = space == std::string_view::npos ? std::string_view{} : trim(options.substr(space));
     }
-    if (action.offset > std::numeric_limits<std::ptrdiff_t>::max() - maximum_read_bytes ||
-        action.limit == 0 || action.limit > maximum_read_bytes) {
-        throw ProtocolError("Read offset is out of range or limit is outside 1 to 262144 bytes");
+    action.limit = size.value_or(default_read_bytes);
+    if (action.limit == 0 || action.limit > maximum_read_bytes) {
+        throw ProtocolError("READ size must be from 1 to 262144 bytes");
     }
+    const auto base = offset.value_or(0);
+    const auto index = page.value_or(0);
+    const auto max_start = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) - action.limit;
+    if (base > max_start || index > (max_start - base) / action.limit) {
+        throw ProtocolError("READ page and offset exceed the supported byte range");
+    }
+    action.offset = base + index * action.limit;
 }
 
 std::string channel_path(const Channel& channel, const std::string& filename) {
@@ -378,7 +407,8 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
                                                     quote(action.argument), action.offset));
         }
         if (file.next_offset) {
-            next.results += std::format("Request the next page with offset={} after the quoted path.\n", *file.next_offset);
+            next.results += std::format("For the next page, use size=\"{}\" offset=\"{}\" after the same quoted path.\n",
+                                        action.limit, *file.next_offset);
         }
         break;
     }

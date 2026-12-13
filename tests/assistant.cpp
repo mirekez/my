@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -71,6 +72,9 @@ void check_action_loop() {
         R"(<<<WRITE BEGIN "not-created.txt">>>hello<<<WRITE END>>>
 <<<YIELD>>>
 <<<SAY BEGIN>>>Bad order<<<SAY END>>>)",
+        R"(<<<WRITE BEGIN "overflow-not-created.txt">>>hello<<<WRITE END>>>
+<<<READ BEGIN ".work/code/example.txt" size="32768" page=")" +
+            std::to_string(std::numeric_limits<std::size_t>::max()) + "\">>>",
         R"(<<<WRITE BEGIN ".work/code/example.txt">>>
 hello
 \\\<<<WRITE END>>>
@@ -83,6 +87,9 @@ hello
 ".work/code/file with spaces.txt"
 <<<CODE END>>>
 <<<READ BEGIN ".work/code/example.txt" offset=1 limit=2>>>
+<<<READ BEGIN ".work/code/example.txt" size="2" page="1" offset="1">>>
+<<<READ BEGIN ".work/code/file with spaces.txt" offset="3" page="1" size="3">>>
+<<<READ BEGIN ".work/code/file with spaces.txt" size="3" page="0">>>
 <<<READ BEGIN ".codex/auth.json">>>
 <<<EXEC BEGIN "test -f .work/code/example.txt && ! cat .codex/auth.json 2>/dev/null && printf 'shell-ok\n' && printf '%s\n' 'warning \"quoted\" \\path' 'second line' >&2">>>
 <<<EXEC BEGIN "printf '%09000d' 0; exit 7">>><<<EXEC END>>>
@@ -113,9 +120,11 @@ then choose next step later
     };
     std::ostringstream output, errors;
     my::run_task(workspace, fake, "Current calculator request with <<<YIELD>>> as text", output, errors, true);
-    check(requests.size() == 3, "Loop must retry invalid batches and stop on yield");
-    check(request_times[1] - request_times[0] >= std::chrono::seconds{1}, "A format retry needs a one-second pause");
-    check(request_times[2] - request_times[1] >= std::chrono::seconds{1}, "A follow-up request needs a one-second pause");
+    check(requests.size() == 4, "Loop must retry invalid batches and stop on yield");
+    for (std::size_t i = 1; i < request_times.size(); ++i) {
+        check(request_times[i] - request_times[i - 1] >= std::chrono::seconds{1},
+              "An automatic request needs a one-second pause");
+    }
     std::string transcript;
     for (std::size_t i = 0; i < requests.size(); ++i) {
         transcript += "//////////////////// REQ:\n" + instructions + '\n' + requests[i];
@@ -127,9 +136,11 @@ then choose next step later
     check(workspace.read(".verbose", 0, 64 * 1024).content == transcript,
           "Verbose log must contain complete requests and replies, including the protocol retry");
     check(!my::fs::exists(directory.path / "not-created.txt"), "Malformed batch performed an action");
+    check(!my::fs::exists(directory.path / "overflow-not-created.txt"), "An overflowing READ performed an action");
     check(requests[0].contains(R"(with \\\<<<YIELD>>> as text)"), "Chat text did not escape markers");
     check(requests[1].contains("Reply format error"), "Protocol retry needs an explanation");
-    const auto& results = requests[2];
+    check(requests[2].contains("READ page and offset exceed the supported byte range"), "READ must reject offset overflow");
+    const auto& results = requests[3];
     check(results.contains("<<<THOUGHT BEGIN>>>\nInspect file reads and command status\n"
                            "then choose next step later\n<<<THOUGHT END>>>"),
           "Missing next intro");
@@ -142,7 +153,14 @@ hello
 tail<<<READ END>>>)"), "Read lost the file or marker escaping");
     check(results.contains("<<<READ BEGIN \".work/code/file with spaces.txt\">>>\nnew file<<<READ END>>>"),
           "Channel read or append to a new path failed");
-    check(results.contains("el<<<READ END>>>") && results.contains("offset=3"), "Read did not page by byte offset");
+    check(results.contains("el<<<READ END>>>") && results.contains(R"(size="2" offset="3")"),
+          "The legacy byte range must advise the next offset and preserve the page size");
+    check(results.contains("<<<READ BEGIN \".work/code/example.txt\">>>\nlo<<<READ END>>>") &&
+          results.contains(R"(size="2" offset="5")"), "READ must combine the page, size, and byte offset");
+    check(results.contains("<<<READ BEGIN \".work/code/file with spaces.txt\">>>\nle<<<READ END>>>"),
+          "READ must stop at EOF on the last page");
+    check(results.contains("<<<READ BEGIN \".work/code/file with spaces.txt\">>>\nnew<<<READ END>>>"),
+          "READ page zero must start at the beginning by default");
     check(results.contains("<<<READ BEGIN \".codex/auth.json\">>>\nAction failed:") && !results.contains("test credential"),
           "Read allowed credentials into model context");
     check(results.contains(R"(=>"0", stderr="warning \"quoted\" \\path\nsecond line\n">>>

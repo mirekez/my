@@ -42,7 +42,9 @@ The predefined intro lives in [`src/assistant.cpp`](src/assistant.cpp). The requ
 
 A reply can overwrite or append files, request reads, run Bash commands, carry forward notes, show a message, and yield. Text on the line immediately after an opening marker starts the body. Closing a file block inline preserves a file without a final newline. Escape a literal `<<<` inside a body with three backslashes (`\\\<<<`).
 
-Request a file with `<<<READ BEGIN "path">>>` or use its channel marker, such as `<<<CODE BEGIN "filename">>>`. A read can specify a byte range with `<<<READ BEGIN "path" offset=65536 limit=65536>>>`. Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr="">>>`. The marker carries up to 8 KiB of stderr with escaped line breaks. The body contains only stdout when it fits within 8 KiB. The full log records stdout followed by a labeled stderr section.
+Request a file with `<<<READ BEGIN "path">>>` or use its channel marker, such as `<<<CODE BEGIN "filename">>>`. To page through a file, use `<<<READ BEGIN "path" size="32768" page="1" offset="0">>>`. `page` is zero-based, and the read starts at `offset + page * size`. All three parameters are optional. The default size is 64 KiB, the maximum is 256 KiB, and `page` and `offset` default to zero. The older `limit` spelling is an alias for `size`.
+
+Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr="">>>`. The marker carries up to 8 KiB of stderr with escaped line breaks. The body contains only stdout when it fits within 8 KiB. The full log records stdout followed by a labeled stderr section.
 
 Each user message and `SAY` block gets its own file in `.work/control`, with a UTC timestamp and up to its first 20 words in the filename. Each `THOUGHT` block also gets its own file there. The filename starts with `thought_` followed by up to its first 10 words, and the file contains the full block body.
 
