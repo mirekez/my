@@ -1,0 +1,10 @@
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - cxx-compiler
+  - cmake>=3.28
+  - ninja
+  - libcurl>=7.85
+  - nlohmann_json
+  - tomlplusplus

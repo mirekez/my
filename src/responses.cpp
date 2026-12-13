@@ -1,0 +1,276 @@
+#include "assistant.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+#include <curl/curl.h>
+#include <nlohmann/json.hpp>
+#include <toml++/toml.hpp>
+
+namespace my {
+namespace {
+
+using Json = nlohmann::json;
+
+constexpr std::string_view chatgpt_base = "https://chatgpt.com/backend-api/";
+constexpr std::string_view api_url = "https://api.openai.com/v1/responses";
+
+struct Credentials {
+    std::string url;
+    std::string token;
+    std::string account;
+};
+
+std::string chatgpt_url(const fs::path& config) {
+    std::string base(chatgpt_base);
+    if (fs::exists(config)) {
+        try {
+            base = toml::parse_file(config.string())["chatgpt_base_url"].value_or(base);
+        } catch (const toml::parse_error&) {
+            throw std::runtime_error("Could not parse .codex/config.toml");
+        }
+    }
+    while (base.ends_with('/')) {
+        base.pop_back();
+    }
+
+    // Only send saved ChatGPT OAuth tokens to HTTPS ChatGPT backend origins.
+    const auto host_start = std::string_view("https://").size();
+    const auto path_start = base.find('/', host_start);
+    if (!base.starts_with("https://") || path_start == std::string::npos ||
+        base.find_first_of("@?#\\") != std::string::npos) {
+        throw std::runtime_error("Expected an HTTPS ChatGPT backend in .codex/config.toml");
+    }
+    const auto host = std::string_view(base).substr(host_start, path_start - host_start);
+    if ((host != "chatgpt.com" && !host.ends_with(".chatgpt.com")) ||
+        !std::ranges::all_of(host, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+        }) || base.contains('\0')) {
+        throw std::runtime_error("The ChatGPT credential endpoint must use a chatgpt.com host");
+    }
+    if (base.ends_with("/codex/responses")) {
+        return base;
+    }
+    return base.ends_with("/codex") ? base + "/responses" : base + "/codex/responses";
+}
+
+Credentials load_credentials(const fs::path& codex_home) {
+    std::ifstream auth_file(codex_home / "auth.json");
+    if (!auth_file) {
+        throw std::runtime_error("Could not open .codex/auth.json in the launch directory");
+    }
+    const auto auth = Json::parse(auth_file, nullptr, false);
+    if (!auth.is_object()) {
+        throw std::runtime_error("Could not parse .codex/auth.json");
+    }
+    const auto expected = [](const Json& object, const char* key) {
+        const auto it = object.find(key);
+        if (it == object.end() || !it->is_string()) {
+            return std::string{};
+        }
+        auto value = it->get<std::string>();
+        if (value.find_first_of("\r\n") != std::string::npos || value.contains('\0')) {
+            throw std::runtime_error("Unexpected newline or NUL in .codex credentials");
+        }
+        return value;
+    };
+    const auto mode = expected(auth, "auth_mode");
+    if (mode == "chatgpt" || mode == "chatgptAuthTokens" || (mode.empty() && auth.contains("tokens"))) {
+        const auto& tokens = auth.at("tokens");
+        auto token = expected(tokens, "access_token");
+        if (token.empty()) {
+            throw std::runtime_error("Missing ChatGPT access token in .codex/auth.json");
+        }
+        return {chatgpt_url(codex_home / "config.toml"), std::move(token), expected(tokens, "account_id")};
+    }
+    if (mode.empty() || mode == "apikey" || mode == "api_key") {
+        auto key = expected(auth, "OPENAI_API_KEY");
+        if (!key.empty()) {
+            return {std::string(api_url), std::move(key), {}};
+        }
+    }
+    throw std::runtime_error("Expected a saved ChatGPT login or OpenAI API key in .codex/auth.json");
+}
+
+std::string completed_text(const Json& response) {
+    if (!response.is_object() || response.value("status", "completed") != "completed" ||
+        (response.contains("error") && !response["error"].is_null())) {
+        throw std::runtime_error("The model returned an incomplete or failed response");
+    }
+    std::string text;
+    for (const auto& item : response.value("output", Json::array())) {
+        if (item.value("type", "") == "message") {
+            for (const auto& content : item.value("content", Json::array())) {
+                if (content.value("type", "") == "output_text") {
+                    text += content.value("text", "");
+                }
+            }
+        }
+    }
+    return text;
+}
+
+class CurlRuntime {
+public:
+    CurlRuntime() {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+            throw std::runtime_error("Could not initialize libcurl");
+        }
+    }
+    ~CurlRuntime() { curl_global_cleanup(); }
+};
+
+class Headers {
+public:
+    Headers() = default;
+    ~Headers() { curl_slist_free_all(list_); }
+    Headers(const Headers&) = delete;
+    Headers& operator=(const Headers&) = delete;
+
+    void add(const std::string& value) {
+        auto* added = curl_slist_append(list_, value.c_str());
+        if (!added) {
+            throw std::bad_alloc();
+        }
+        list_ = added;
+    }
+
+    [[nodiscard]] curl_slist* get() const { return list_; }
+
+private:
+    curl_slist* list_ = nullptr;
+};
+
+std::size_t receive(char* data, std::size_t size, std::size_t count, void* destination) noexcept {
+    constexpr std::size_t maximum = 8 * 1024 * 1024;
+    auto& response = *static_cast<std::string*>(destination);
+    const auto length = size * count;
+    if (length > maximum - response.size()) {
+        return 0;
+    }
+    try {
+        response.append(data, length);
+        return length;
+    } catch (...) {
+        return 0;
+    }
+}
+
+}  // namespace
+
+std::string response_text(std::string_view payload) {
+    const auto first = payload.find_first_not_of(" \t\r\n");
+    if (first != std::string_view::npos && payload[first] == '{') {
+        const auto text = completed_text(Json::parse(payload));
+        if (!text.empty()) {
+            return text;
+        }
+    } else {
+        std::string data;
+        std::string complete;
+        std::string deltas;
+        const auto dispatch = [&] {
+            if (data.empty() || data == "[DONE]") {
+                data.clear();
+                return;
+            }
+            const auto event = Json::parse(data);
+            data.clear();
+            const auto type = event.value("type", "");
+            if (type == "response.output_text.delta") {
+                deltas += event.value("delta", "");
+            } else if (type == "response.completed") {
+                complete = completed_text(event.at("response"));
+                if (complete.empty()) {
+                    complete = deltas;
+                }
+            } else if (type == "response.failed" || type == "response.incomplete" || type == "error") {
+                throw std::runtime_error("The model returned an incomplete or failed response");
+            }
+        };
+        while (!payload.empty()) {
+            const auto newline = payload.find('\n');
+            auto line = payload.substr(0, newline);
+            payload.remove_prefix(newline == std::string_view::npos ? payload.size() : newline + 1);
+            if (line.ends_with('\r')) {
+                line.remove_suffix(1);
+            }
+            if (line.empty()) {
+                dispatch();
+            } else if (line.starts_with("data:")) {
+                line.remove_prefix(5);
+                if (line.starts_with(' ')) {
+                    line.remove_prefix(1);
+                }
+                if (!data.empty()) {
+                    data += '\n';
+                }
+                data.append(line);
+            }
+        }
+        dispatch();
+        if (!complete.empty()) {
+            return complete;
+        }
+    }
+    throw std::runtime_error("The model returned no completed text to parse");
+}
+
+Responses::Responses(fs::path codex_home) : codex_home_(std::move(codex_home)) {}
+
+std::string Responses::operator()(std::string_view instructions, std::string_view context) const {
+    static const CurlRuntime runtime;
+    const auto credentials = load_credentials(codex_home_);
+    const Json request{
+        {"model", model}, {"instructions", instructions}, {"stream", true}, {"store", false},
+        {"input", Json::array({Json{{"role", "user"}, {"content", context}}})},
+        {"tools", Json::array()}, {"tool_choice", "auto"}, {"parallel_tool_calls", true},
+    };
+    const auto body = request.dump(-1, ' ', false, Json::error_handler_t::replace);
+    Headers headers;
+    headers.add("Content-Type: application/json");
+    headers.add("Accept: text/event-stream");
+    headers.add("Authorization: Bearer " + credentials.token);
+    if (!credentials.account.empty()) {
+        headers.add("ChatGPT-Account-Id: " + credentials.account);
+    }
+
+    std::string response;
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(), curl_easy_cleanup);
+    if (!client) {
+        throw std::runtime_error("Could not create HTTPS client");
+    }
+    curl_easy_setopt(client.get(), CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(client.get(), CURLOPT_URL, credentials.url.c_str());
+    curl_easy_setopt(client.get(), CURLOPT_USERAGENT, "my-assistant/0.1");
+    curl_easy_setopt(client.get(), CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(client.get(), CURLOPT_POSTFIELDS, body.data());
+    curl_easy_setopt(client.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+    curl_easy_setopt(client.get(), CURLOPT_WRITEFUNCTION, receive);
+    curl_easy_setopt(client.get(), CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(client.get(), CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(client.get(), CURLOPT_TIMEOUT, 180L);
+    curl_easy_setopt(client.get(), CURLOPT_NOSIGNAL, 1L);
+    if (const auto* certificates = std::getenv("SSL_CERT_FILE")) {
+        curl_easy_setopt(client.get(), CURLOPT_CAINFO, certificates);
+    }
+    if (const auto code = curl_easy_perform(client.get()); code != CURLE_OK) {
+        throw std::runtime_error(std::string("Responses HTTPS request failed: ") + curl_easy_strerror(code));
+    }
+    long status = 0;
+    curl_easy_getinfo(client.get(), CURLINFO_RESPONSE_CODE, &status);
+    if (status < 200 || status >= 300) {
+        auto error = "Responses endpoint returned HTTP " + std::to_string(status);
+        if (status == 401) {
+            error += " (refresh the saved login using Codex)";
+        }
+        throw std::runtime_error(error);
+    }
+    return response_text(response);
+}
+
+}  // namespace my
