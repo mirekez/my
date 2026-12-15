@@ -39,6 +39,7 @@ public:
     Workspace(const fs::path& root, const fs::path& codex_home);
 
     [[nodiscard]] std::vector<fs::path> inventory(const Channel& channel) const;
+    [[nodiscard]] std::vector<std::string> prompt_history() const;
     [[nodiscard]] FilePage read(const fs::path& path, std::size_t offset, std::size_t limit) const;
     void write(const fs::path& path, std::string_view content) const;
     void append(const fs::path& path, std::string_view content) const;
@@ -47,7 +48,6 @@ public:
 
 private:
     fs::path root_;
-    bool contains_credentials_;
 };
 
 inline constexpr std::string_view model = "gpt-6.2-sol";

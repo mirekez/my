@@ -1,10 +1,10 @@
 #include "assistant.hpp"
+#include "interrupt.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <cstdlib>
 #include <format>
 #include <sstream>
 #include <stdexcept>
@@ -14,18 +14,13 @@
 #include <vector>
 
 #include <fcntl.h>
-#include <linux/landlock.h>
 #include <sys/file.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace my {
 namespace {
-
-using namespace std::chrono_literals;
 
 [[noreturn]] void fail(const std::string& message) {
     throw std::system_error(errno, std::generic_category(), message);
@@ -141,97 +136,63 @@ std::string message_title(std::string_view message, int word_limit) {
     return title.empty() ? "message" : title;
 }
 
-constexpr auto read_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
-                             LANDLOCK_ACCESS_FS_EXECUTE;
-constexpr auto write_access = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
-                              LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR |
-                              LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |
-                              LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_SYM |
-                              LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE;
-constexpr auto handled_access = read_access | write_access | LANDLOCK_ACCESS_FS_MAKE_CHAR |
-                                LANDLOCK_ACCESS_FS_MAKE_BLOCK;
-
-void allow(int ruleset, const fs::path& path, __u64 access) {
-    File item(::open(path.c_str(), O_PATH | O_CLOEXEC));
-    if (item.get() < 0) {
-        if (errno == ENOENT) {
-            return;
-        }
-        fail("Open command sandbox path " + path.string());
-    }
-    struct stat status{};
-    if (::fstat(item.get(), &status) < 0) {
-        fail("Inspect command sandbox path");
-    }
-    if (!S_ISDIR(status.st_mode)) {
-        access &= LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE |
-                  LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
-    }
-    const landlock_path_beneath_attr rule{access, item.get()};
-    if (::syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) < 0) {
-        fail("Add command sandbox path " + path.string());
-    }
-}
-
-File command_rules(const fs::path& root, bool contains_credentials, const fs::path& prefix) {
-    if (::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) < 3) {
-        throw std::runtime_error("Execute requires Linux Landlock ABI 3 (Linux 6.2 or later)");
-    }
-    landlock_ruleset_attr attributes{};
-    attributes.handled_access_fs = handled_access;
-    File rules(static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attributes, sizeof(attributes), 0)));
-    if (rules.get() < 0) {
-        fail("Create command sandbox");
-    }
-    for (const auto* path : {"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache",
-                             "/etc/localtime", "/dev/urandom"}) {
-        allow(rules.get(), path, read_access);
-    }
-    allow(rules.get(), "/dev/null", read_access | LANDLOCK_ACCESS_FS_WRITE_FILE);
-
-    if (!prefix.empty()) {
-        for (const auto* subdir : {"bin", "include", "lib", "lib64", "libexec", "share"}) {
-            allow(rules.get(), prefix / subdir, read_access);
-        }
-        for (const auto& item : fs::directory_iterator(prefix)) {
-            if (item.is_directory() && item.path().filename().string().contains("-conda-linux-")) {
-                allow(rules.get(), item.path(), read_access);
-            }
+bool needs_command_group(std::string_view command) {
+    // Leave continuation handling, quoting and heredocs to Bash.
+    for (std::size_t i = 0; i + 1 < command.size(); ++i) {
+        if (command[i] == '\\') {
+            ++i;
+        } else if (command[i] == '\n') {
+            return true;
         }
     }
-
-    if (contains_credentials) {
-        // Landlock grants are inherited, so grant individual entries when .codex is here.
-        for (const auto& item : fs::directory_iterator(root)) {
-            if (!reserved(item.path().filename()) && !item.is_symlink() &&
-                (item.is_directory() || item.is_regular_file())) {
-                const auto access = item.is_directory() ? read_access | write_access : read_access;
-                allow(rules.get(), item.path(), access);
-            }
-        }
-    } else {
-        allow(rules.get(), root, read_access | write_access);
-    }
-    return rules;
+    return false;
 }
 
 int wait_for_command(pid_t child) {
-    const auto deadline = std::chrono::steady_clock::now() + 90s;
-    int status = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-        const auto result = ::waitpid(child, &status, WNOHANG);
-        if (result == child) {
-            ::kill(-child, SIGKILL);
-            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if (::setpgid(child, child) < 0 && errno != EACCES && errno != ESRCH) {
+        const auto group_error = errno;
+        ::kill(child, SIGKILL);
+        while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+        errno = group_error;
+        fail("Set command process group");
+    }
+
+    set_interrupt_group(child);
+    // Keep the group leader's PID reserved until the interrupt handler is unregistered.
+    siginfo_t child_info{};
+    int options = WEXITED | WNOWAIT | WNOHANG;
+    std::optional<std::chrono::steady_clock::time_point> interrupt_deadline;
+    while (true) {
+        const auto result = ::waitid(P_PID, child, &child_info, options);
+        if (result == 0 && child_info.si_pid == child) {
+            break;
         }
-        if (result == -1 && errno != EINTR) {
+        if (result < 0 && errno != EINTR) {
+            set_interrupt_group(0);
             fail("Wait for command");
         }
-        std::this_thread::sleep_for(25ms);
+        if (interrupt_pending()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!interrupt_deadline) {
+                interrupt_deadline = now + std::chrono::seconds{1};
+            } else if (now >= *interrupt_deadline) {
+                ::kill(-child, SIGKILL);
+                options = WEXITED | WNOWAIT;
+                continue;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
     }
+    set_interrupt_group(0);
     ::kill(-child, SIGKILL);
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    return 124;
+
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fail("Reap command");
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
 }  // namespace
@@ -244,10 +205,10 @@ std::string timestamp() {
 }
 
 Workspace::Workspace(const fs::path& root, const fs::path& codex_home)
-    : root_(fs::canonical(root)), contains_credentials_(root_ == codex_home.parent_path()) {
+    : root_(fs::canonical(root)) {
     const auto credentials = fs::weakly_canonical(codex_home);
     if (fs::is_symlink(fs::symlink_status(codex_home))) {
-        throw std::runtime_error("Use a real .codex directory so commands can be kept separate from it");
+        throw std::runtime_error("Use a real .codex directory for credential lookup");
     }
     if (!fs::is_directory(root_) || within(root_, credentials) ||
         (within(credentials, root_) && credentials.parent_path() != root_)) {
@@ -280,6 +241,36 @@ std::vector<fs::path> Workspace::inventory(const Channel& channel) const {
         result.push_back(std::move(files[i].second));
     }
     return result;
+}
+
+std::vector<std::string> Workspace::prompt_history() const {
+    const fs::path control = ".work/control";
+    std::vector<fs::path> paths;
+    for (const auto& file : fs::directory_iterator(root_ / control)) {
+        const auto name = file.path().filename().string();
+        // Only the role immediately after the timestamp identifies a user message.
+        const auto role = name.find('-');
+        if (role != std::string::npos && std::string_view(name).substr(role).starts_with("-user-") &&
+            name.ends_with(".txt") && fs::is_regular_file(file.symlink_status())) {
+            paths.push_back(control / name);
+        }
+    }
+    std::ranges::sort(paths);
+    std::vector<std::string> prompts;
+    for (const auto& path : paths) {
+        try {
+            auto prompt = read(path, 0, fs::file_size(root_ / path)).content;
+            if (prompt.ends_with('\n')) {
+                prompt.pop_back();
+            }
+            if (prompt.find_first_not_of(" \t\r\n") != std::string::npos && !prompt.contains('\0')) {
+                prompts.push_back(std::move(prompt));
+            }
+        } catch (const std::system_error&) {
+            // A deleted or unreadable history entry should not prevent opening the prompt.
+        }
+    }
+    return prompts;
 }
 
 FilePage Workspace::read(const fs::path& path, std::size_t offset, std::size_t limit) const {
@@ -353,7 +344,7 @@ void Workspace::append(const fs::path& path, std::string_view content) const {
 void Workspace::record(std::string_view role, std::string_view message) const {
     const fs::path control = ".work/control";
     if (role == "thought") {
-        const auto filename = std::format("thought_{}_{}_{}.txt", message_title(message, 10), timestamp(), ::getpid());
+        const auto filename = std::format("{}-thought_{}_{}.txt", timestamp(), message_title(message, 10), ::getpid());
         write(control / filename, message);
         return;
     }
@@ -377,40 +368,26 @@ CommandResult Workspace::execute(const std::string& command) const {
     const auto shell_header = "$ " + command + "\n";
     write_all(file.get(), shell_header);
 
-    const auto* activated_prefix = std::getenv("CONDA_PREFIX");
-    const fs::path prefix = activated_prefix ? fs::canonical(activated_prefix) : fs::path{};
-    const auto rules = command_rules(root_, contains_credentials_, prefix);
-    const auto system_path = "/usr/bin:/bin";
-    std::vector<std::string> environment{
-        "PATH=" + (prefix.empty() ? std::string(system_path) : (prefix / "bin").string() + ':' + system_path),
-        "TMPDIR=" + (root_ / ".work/logs").string(), "LANG=C.UTF-8",
-    };
-    for (const auto* key : {"CONDA_PREFIX", "CC", "CXX", "CMAKE_PREFIX_PATH"}) {
-        if (const auto* value = std::getenv(key)) {
-            environment.push_back(std::string(key) + '=' + value);
-        }
-    }
-    std::vector<char*> envp;
-    for (auto& entry : environment) {
-        envp.push_back(entry.data());
-    }
-    envp.push_back(nullptr);
-
+    const auto script = needs_command_group(command) ? "(\n" + command + "\n)" : command;
+    throw_if_interrupted();
     const auto child = ::fork();
     if (child < 0) {
         fail("Start command");
     }
     if (child == 0) {
+        struct sigaction default_interrupt{};
+        default_interrupt.sa_handler = SIG_DFL;
+        ::sigemptyset(&default_interrupt.sa_mask);
         if (::dup2(stderr_file.get(), STDERR_FILENO) < 0 || ::dup2(file.get(), STDOUT_FILENO) < 0 ||
             ::dup2(input.get(), STDIN_FILENO) < 0 || ::setpgid(0, 0) < 0 ||
-            ::chdir(root_.c_str()) < 0 || ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-            ::syscall(SYS_landlock_restrict_self, rules.get(), 0) < 0) {
-            constexpr std::string_view error = "Could not start command in the workspace sandbox\n";
+            ::sigaction(SIGINT, &default_interrupt, nullptr) < 0 ||
+            ::chdir(root_.c_str()) < 0) {
+            constexpr std::string_view error = "Could not start command in the workspace\n";
             (void)::write(STDERR_FILENO, error.data(), error.size());
             ::_exit(125);
         }
-        const char* args[]{"bash", "--noprofile", "--norc", "-c", command.c_str(), nullptr};
-        ::execve("/bin/bash", const_cast<char* const*>(args), envp.data());
+        const char* args[]{"bash", "--noprofile", "--norc", "-c", script.c_str(), nullptr};
+        ::execv("/bin/bash", const_cast<char* const*>(args));
         ::_exit(126);
     }
     const auto status = wait_for_command(child);

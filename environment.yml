@@ -7,4 +7,5 @@ dependencies:
   - make
   - libcurl>=7.85
   - nlohmann_json
+  - readline
   - tomlplusplus

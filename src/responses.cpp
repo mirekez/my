@@ -1,4 +1,5 @@
 #include "assistant.hpp"
+#include "interrupt.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -256,10 +257,16 @@ std::string Responses::operator()(std::string_view instructions, std::string_vie
     curl_easy_setopt(client.get(), CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(client.get(), CURLOPT_TIMEOUT, 180L);
     curl_easy_setopt(client.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(client.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(client.get(), CURLOPT_XFERINFOFUNCTION, +[](void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+        return interrupt_pending() ? 1 : 0;
+    });
     if (const auto* certificates = std::getenv("SSL_CERT_FILE")) {
         curl_easy_setopt(client.get(), CURLOPT_CAINFO, certificates);
     }
-    if (const auto code = curl_easy_perform(client.get()); code != CURLE_OK) {
+    const auto code = curl_easy_perform(client.get());
+    throw_if_interrupted();
+    if (code != CURLE_OK) {
         throw std::runtime_error(std::string("Responses HTTPS request failed: ") + curl_easy_strerror(code));
     }
     long status = 0;

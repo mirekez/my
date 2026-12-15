@@ -4,7 +4,7 @@
 
 ## Build and start
 
-Use Conda on Linux with Landlock ABI 3 or later for command execution. From the project directory, build and start the chat with these commands.
+Use Conda on Linux. From the project directory, build and start the chat with these commands.
 
 ```bash
 conda env update --prefix ./.conda --file environment.yml
@@ -23,11 +23,19 @@ If `build/` was configured with Ninja, add `--fresh` to the CMake command above 
 
 ## Create a calculator
 
-Use `--once` for one request or start the chat for follow-up requests. `/quit` exits the chat. `--workspace` selects an existing directory for file actions, commands, and `.work`. The workspace defaults to the launch directory, and credential lookup starts there regardless of `--workspace`.
+Use `--once` for one request or start the chat for follow-up requests. `--workspace` selects an existing directory for file actions, commands, and `.work`. The workspace defaults to the launch directory, and credential lookup starts there regardless of `--workspace`.
+
+The interactive prompt uses GNU Readline. Enter inserts a newline, and Shift+Enter or Alt+Enter submits the prompt. Use Alt+Enter on terminals that send the same key sequence for Enter and Shift+Enter. Submit `/quit` or send EOF to exit. Piped input submits one task per line.
+
+Use Up and Down to recall and edit previous prompts, or Ctrl+R to search backward. Each multiline prompt is one history entry. When you reopen a workspace, Readline loads its saved user messages from `.work/control`.
+
+Ctrl+C cancels the active command or clears the current prompt. The chat returns to the prompt after cancellation. Press Ctrl+C twice within two seconds to exit the assistant.
 
 Within a task, `my` pauses for one second before each automatic follow-up request, including format retries.
 
-Use `--verbose` to append the full prompt and each model reply to `.verbose` in the selected workspace. The log uses `//////////////////// REQ:` and `//////////////////// RESP:` on separate lines, including for requests retried after a format error.
+The terminal shows each `THOUGHT` block as a `*` bullet and displays `SAY` as plain message text. File actions and `EXEC` appear as one-line `-` bullets followed by a blank line. `YIELD` returns to the prompt silently.
+
+Use `--verbose` to append the full prompt and each model reply to `.work/.verbose` in the selected workspace. The log uses `//////////////////// REQ:` and `//////////////////// RESP:` on separate lines, including for requests retried after a format error.
 
 ```bash
 mkdir -p build/calculator-demo
@@ -44,8 +52,23 @@ A reply can overwrite or append files, request reads, run Bash commands, carry f
 
 Request a file with `<<<READ BEGIN "path">>>` or use its channel marker, such as `<<<CODE BEGIN "filename">>>`. To page through a file, use `<<<READ BEGIN "path" size="32768" page="1" offset="0">>>`. `page` is zero-based, and the read starts at `offset + page * size`. All three parameters are optional. The default size is 64 KiB, the maximum is 256 KiB, and `page` and `offset` default to zero. The older `limit` spelling is an alias for `size`.
 
-Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr="">>>`. The marker carries up to 8 KiB of stderr with escaped line breaks. The body contains only stdout when it fits within 8 KiB. The full log records stdout followed by a labeled stderr section.
+For a short command, use `<<<EXEC BEGIN "pwd">>>`. Inside the quoted argument, use real line breaks or `\n` for newlines. Escape double quotes as `\"` and backslashes as `\\`. A malformed marker triggers a retry of the whole reply before any actions run.
 
-Each user message and `SAY` block gets its own file in `.work/control`, with a UTC timestamp and up to its first 20 words in the filename. Each `THOUGHT` block also gets its own file there. The filename starts with `thought_` followed by up to its first 10 words, and the file contains the full block body.
+For multiline commands, write Bash directly in an `EXEC` body. A trailing `\` continues a command on the next line. Separate commands run together in one `( ... )` group, share shell variables and produce a single result with the last command’s exit status.
 
-Bash runs from the workspace with the active Conda toolchain. When the credentials directory is alongside `.work`, use `.work/code` or an existing project subdirectory for shell-generated files. `WRITE` and `APPEND` can save source files directly at the workspace root.
+```text
+<<<EXEC BEGIN>>>
+name="example"
+printf '%s\n' \
+    "$name" > .work/logs/example.log
+cat .work/logs/example.log
+<<<EXEC END>>>
+```
+
+Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr="">>>`. A nonzero exit status also produces a notice before the marker. The marker carries up to 8 KiB of stderr with escaped line breaks. The body contains only stdout when it fits within 8 KiB. The full log records stdout followed by a labeled stderr section.
+
+Each user message and `SAY` block gets its own file in `.work/control`, with a UTC timestamp and up to its first 20 words in the filename. Each `THOUGHT` block is saved in full there as `<UTC-timestamp>-thought_<first-10-words>_<PID>.txt`. Control filenames replace path separators with underscores. Read the saved message to recover the original paths.
+
+Bash runs from the workspace with the environment and filesystem permissions inherited from `my`, including the active Conda toolchain. Commands can access paths outside the workspace such as `/tmp`. Each `EXEC` waits for the foreground Bash command to exit.
+
+For Git workspaces with an SSH remote, `my` uses an inherited SSH agent when it has identities loaded. Otherwise, `my` starts an OpenSSH agent for the session and loads your default SSH keys with `ssh-add`. `EXEC` uses the agent socket and can read your `known_hosts` file for host verification.

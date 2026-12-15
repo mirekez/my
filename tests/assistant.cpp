@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -52,8 +53,84 @@ void check_responses() {
     check(rejected, "A disconnected stream must not execute a partial answer");
 }
 
+void check_command_markers() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    const std::vector<std::string> replies{
+        R"(<<<WRITE BEGIN "premature.txt">>>bad<<<WRITE END>>>
+<<<EXEC BEGIN "printf bad > .work/logs/broken.log">
+<<<READ BEGIN ".work/logs/broken.log" size="512">>>)",
+        R"(<<<EXEC BEGIN "printf bad">
+>>
+<<<EXEC BEGIN "touch swallowed.txt">>>)",
+        R"(<<<EXEC BEGIN "set -eu\nout=.work/logs/result.log\ncat <<'END' > \"$out\"\nfirst line\nliteral \\n\nEND\nprintf '%s\\n' 'last line' >> \"$out\"">>>
+<<<READ BEGIN ".work/logs/result.log" size="512">>>
+<<<EXEC BEGIN "test -f missing-file">>>
+<<<EXEC BEGIN "cat <<< 'here string'">>>
+<<<EXEC BEGIN>>>
+printf '%s:%s\n' "one" \
+    "two"
+<<<EXEC END>>>
+<<<EXEC BEGIN "printf '%s:%s\\n' three \\
+    four">>>
+<<<EXEC BEGIN>>>
+label="grouped"
+printf '%s:%s\n' "$label" "$BASH_SUBSHELL"
+cat <<'END'
+raw \n and "quotes"
+END
+printf 'group error\n' >&2
+exit 9
+<<<EXEC END>>>
+<<<EXEC BEGIN>>>
+printf '%s\n' "${label-unset}"
+<<<EXEC END>>>
+<<<WRITE BEGIN "literal\n.txt">>>text<<<WRITE END>>>
+<<<READ BEGIN "literal\n.txt">>>)",
+        "<<<YIELD>>>",
+    };
+    std::size_t step = 0;
+    const my::Inference fake = [&](std::string_view prompt, std::string_view context) {
+        check(prompt.contains("path separators replaced by underscores"), "Missing control filename guidance");
+        if (step == 1 || step == 2) {
+            check(context.contains("Reply format error: Close EXEC BEGIN") && context.contains("Reissue"),
+                  "An incomplete EXEC must trigger a full batch retry");
+            check(workspace.inventory(my::work_channels[3]).empty() &&
+                  !my::fs::exists(directory.path / "premature.txt") && !my::fs::exists(directory.path / "swallowed.txt"),
+                  "Malformed EXEC ran part of its batch");
+        }
+        if (step == 3) {
+            check(context.contains(R"(<<<READ BEGIN ".work/logs/result.log">>>
+first line
+literal \n
+last line
+<<<READ END>>>)"), "Escaped command newlines or shell backslashes changed the heredoc");
+            check(context.contains("EXEC returned nonzero status 1.") &&
+                  context.contains(R"(<<<EXEC BEGIN "test -f missing-file"=>"1", stderr="">>>
+<<<EXEC END>>>)"), "A silent command failure needs a notice outside the stdout body");
+            check(context.contains("\nhere string\n<<<EXEC END>>>"), "A Bash here string was parsed as a marker");
+            check(context.contains("\none:two\n<<<EXEC END>>>") && context.contains("\nthree:four\n<<<EXEC END>>>"),
+                  "Backslash continuations must work in raw and quoted EXEC commands");
+            check(context.contains(R"(=>"9", stderr="group error\n">>>
+grouped:1
+raw \n and "quotes"
+<<<EXEC END>>>)"), "A multiline EXEC must use one Bash group and preserve heredocs, stderr and status");
+            check(context.contains("\nunset\n<<<EXEC END>>>"), "Separate EXEC actions shared shell variables");
+            check(context.contains(R"(<<<READ BEGIN "literal\\n.txt">>>
+text<<<READ END>>>)"), "EXEC newline decoding changed a file path");
+        }
+        return replies.at(step++);
+    };
+    std::ostringstream output, errors;
+    my::run_task(workspace, fake, "Check command markers", output, errors);
+    check(step == replies.size() && errors.str().empty(), "Command marker replay failed");
+}
+
 void check_action_loop() {
     const TestDirectory directory;
+    const TestDirectory external_directory;
+    check(::setenv("MY_TEST_EXEC_DIR", external_directory.path.c_str(), 1) == 0,
+          "Could not set command test environment");
     const auto codex = directory.path / ".codex";
     my::fs::create_directory(codex);
     std::ofstream(codex / "auth.json") << "test credential";
@@ -91,8 +168,9 @@ hello
 <<<READ BEGIN ".work/code/file with spaces.txt" offset="3" page="1" size="3">>>
 <<<READ BEGIN ".work/code/file with spaces.txt" size="3" page="0">>>
 <<<READ BEGIN ".codex/auth.json">>>
-<<<EXEC BEGIN "test -f .work/code/example.txt && ! cat .codex/auth.json 2>/dev/null && printf 'shell-ok\n' && printf '%s\n' 'warning \"quoted\" \\path' 'second line' >&2">>>
-<<<EXEC BEGIN "printf '%09000d' 0; exit 7">>><<<EXEC END>>>
+<<<EXEC BEGIN "test -f .work/code/example.txt && test -d \"$MY_TEST_EXEC_DIR\" && printf 'external\n' > \"$MY_TEST_EXEC_DIR/exec.txt\" && printf 'shell-ok\n' && printf '%s\n' 'warning \"quoted\" \\path' 'second line' >&2">>>
+<<<EXEC BEGIN "printf '%09000d' 0
+exit 7">>><<<EXEC END>>>
 <<<EXEC BEGIN "printf 'saved output\n' > .work/logs/redirected-output.txt; printf '%9000s' '' >&2; printf 'stderr tail\n' >&2; printf 'stdout small'; exit 3">>>
 <<<THOUGHT BEGIN>>>
 Inspect file reads and command status
@@ -100,7 +178,8 @@ then choose next step later
 <<<THOUGHT END>>>)",
         R"(<<<THOUGHT BEGIN>>>Final note without newline<<<THOUGHT END>>>
 <<<THOUGHT BEGIN>>>Final note without newline<<<THOUGHT END>>>
-<<<SAY BEGIN>>>Done with tests<<<SAY END>>><<<YIELD>>>
+<<<SAY BEGIN>>>Done with tests
+Full message<<<SAY END>>><<<YIELD>>>
 )",
         "<<<YIELD>>>",
     };
@@ -133,7 +212,8 @@ then choose next step later
             transcript += '\n';
         }
     }
-    check(workspace.read(".verbose", 0, 64 * 1024).content == transcript,
+    check(!my::fs::exists(directory.path / ".verbose"), "Verbose output belongs inside .work");
+    check(workspace.read(".work/.verbose", 0, 64 * 1024).content == transcript,
           "Verbose log must contain complete requests and replies, including the protocol retry");
     check(!my::fs::exists(directory.path / "not-created.txt"), "Malformed batch performed an action");
     check(!my::fs::exists(directory.path / "overflow-not-created.txt"), "An overflowing READ performed an action");
@@ -166,7 +246,13 @@ tail<<<READ END>>>)"), "Read lost the file or marker escaping");
     check(results.contains(R"(=>"0", stderr="warning \"quoted\" \\path\nsecond line\n">>>
 shell-ok
 <<<EXEC END>>>)"), "The result must put escaped stderr in the header and only stdout in the body");
-    check(results.contains(R"(<<<EXEC BEGIN "printf '%09000d' 0; exit 7"=>"7", stderr="">>>
+    std::ifstream external_output(external_directory.path / "exec.txt");
+    std::string external_line;
+    check(std::getline(external_output, external_line) && external_line == "external",
+          "EXEC must inherit the environment and write outside the workspace");
+    ::unsetenv("MY_TEST_EXEC_DIR");
+    check(results.contains(R"(<<<EXEC BEGIN "printf '%09000d' 0
+exit 7"=>"7", stderr="">>>
 <<<EXEC END>>>)"), "Large stdout must leave an empty body with the exit code and stderr in the header");
     check(results.contains("=>\"3\", stderr=\"" + std::string(8192, ' ') + "\">>>\nstdout small<<<EXEC END>>>"),
           "Large stderr must leave stdout inline without labels or an added newline");
@@ -187,32 +273,57 @@ shell-ok
     }
     check(logged_full_stdout, "The command log must retain stdout past the inline limit");
     check(logged_full_stderr, "The command log must retain stderr past the inline limit");
-    check(output.str() == "Done with tests\n", "Say did not echo to the user");
+    const auto terminal = output.str();
+    check(terminal.starts_with("- WRITE \".work/code/example.txt\"\n\n- APPEND \".work/code/example.txt\"\n\n") &&
+          terminal.contains("- READ \".work/code/file with spaces.txt\"\n\n") &&
+          terminal.contains("- EXEC \"printf '%09000d' 0\\nexit 7\"\n\n"),
+          "The terminal must print each dash bullet on one line followed by a blank line");
+    check(terminal.ends_with("* Inspect file reads and command status\n"
+                             "  then choose next step later\n"
+                             "* Final note without newline\n"
+                             "* Final note without newline\n"
+                             "Done with tests\nFull message\n"),
+          "The terminal must print full thought bullets and the full SAY message before yielding");
     const auto control = workspace.inventory(my::work_channels[0]);
     check(control.size() == 6, "Each user message, say, and thought must have its own file");
+    const std::regex thought_filename(R"([0-9]{8}T[0-9]{6}\.[0-9]{6}Z-thought_(.+)_[0-9]+\.txt)");
     int continuation_notes = 0;
     int final_notes = 0;
     for (const auto& path : control) {
         const auto filename = path.filename().string();
-        if (filename.starts_with("thought_Inspect-file-reads-and-command-status-then-choose-next-step_")) {
+        std::smatch match;
+        if (!std::regex_match(filename, match, thought_filename)) {
+            continue;
+        }
+        if (match[1] == "Inspect-file-reads-and-command-status-then-choose-next-step") {
             check(workspace.read(path, 0, 4096).content ==
                       "Inspect file reads and command status\nthen choose next step later\n",
                   "Thought file lost part of its multiline body");
             ++continuation_notes;
-        } else if (filename.starts_with("thought_Final-note-without-newline_")) {
+        } else if (match[1] == "Final-note-without-newline") {
             check(workspace.read(path, 0, 4096).content == "Final note without newline",
                   "Thought file changed its body");
             ++final_notes;
         }
     }
-    check(continuation_notes == 1 && final_notes == 2, "Thought files need distinct names with the first ten words");
+    check(continuation_notes == 1 && final_notes == 2,
+          "Thought files need a UTC prefix and distinct names with the first ten words");
 
     my::run_task(workspace, fake, "New task", output, errors);
-    check(workspace.read(".verbose", 0, 64 * 1024).content == transcript,
+    check(output.str() == terminal, "A standalone YIELD must return silently");
+    check(workspace.read(".work/.verbose", 0, 64 * 1024).content == transcript,
           "Running without verbose must leave the transcript alone");
     check(requests.back().contains("<<<CHAT BEGIN>>>\nNew task<<<CHAT END>>>") &&
           !requests.back().contains("<<<THOUGHT BEGIN>>>") && !requests.back().contains("<<<EXEC BEGIN"),
           "New task inherited the prior loop context");
+
+    workspace.record("user", "First line\nsecond line");
+    workspace.record("assistant", "Another user message");
+    workspace.record("thought", "Previous user request");
+    const my::Workspace reopened(directory.path, codex);
+    check(reopened.prompt_history() == std::vector<std::string>{
+              previous_task, "Current calculator request with <<<YIELD>>> as text", "New task", "First line\nsecond line"},
+          "Prompt history must restore only submitted user messages in chronological order");
 }
 
 }  // namespace
@@ -220,6 +331,7 @@ shell-ok
 int main() {
     try {
         check_responses();
+        check_command_markers();
         check_action_loop();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

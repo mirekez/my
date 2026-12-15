@@ -1,4 +1,5 @@
 #include "assistant.hpp"
+#include "interrupt.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -22,19 +23,23 @@ This work request contains all following types of details after a START marker: 
 1. current work description from user is between markers <<<CHAT BEGIN>>> <<<CHAT END>>>
 2. some portion of previous response, marked as <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
 3. requested files contents in <<<READ BEGIN "path/filename">>><<<READ END>>>
-4. requested executions stdout output, each between markers <<<EXEC BEGIN "bash command text"=>"return code", stderr="stderr output">>> <<<EXEC END>>>
+4. requested executions stdout output, each between markers <<<EXEC BEGIN "bash command text"=>"return value", stderr="stderr output">>> <<<EXEC END>>>
 Use the following command markers (as many as you need) in your answer according to your needs to fulfill the work request inside CHAT marker.
 1. overwrite files contents with: <<<WRITE BEGIN "path/filename">>> <<<WRITE END>>>
 2. request reading of files contents: <<<READ BEGIN "path/filename" size="32768" page="N" offset="MMMM">>>
    READ returns up to size bytes starting at offset + page * size. The page is zero-based. The defaults are size=65536, page=0, and offset=0.
 3. append files contents: <<<APPEND BEGIN "path/filename">>> <<<APPEND END>>>
 4. run bash execs with: <<<EXEC BEGIN "bash command text">>>
+   In a quoted EXEC, close with ">>>. Use real line breaks or \n between commands. Use \\n for a literal shell escape, as in printf '%s\\n' value.
+   For multiline Bash, put the raw script between <<<EXEC BEGIN>>> and <<<EXEC END>>> on separate lines. Use normal Bash quoting and a trailing \ to continue a command. Separate commands run together in one ( ... ) group with the last command's status.
+   Check each exit status and stderr. If a command may have stopped early, verify its output files exist before reading them.
 5. preserve your on-fly thoughts, top level TODO plan and what you already done with markers <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
 6. say something to user in chat with marker <<<SAY BEGIN>>> <<<SAY END>>>
 7. yield control to the user (stop work loop) when you think task is finished or there is a question or uncertainty: <<<YIELD>>>
 You should use the following folders with files representing independent channels containing intermediate results of work (to be selectively requested in context later):
 1. .work/control/ - for files with chat messages from user and answers to him and model thoughts, you can only read, assistent writes chat and thoughts there itself
-2. .work/code/ - save here temporary, found, grepped, generated or selected source code fragments during work (which are not delivered source code yet) - you can use them later
+   Control filenames are shortened titles with path separators replaced by underscores. Read the file for the original paths and verify them in the workspace. Never infer a source path from a title or preview filename.
+2. .work/code/ - you need to save and keep updated here your preview vision to all source files larger 10kB, to understand what they do in brief, which functions have and their algorithms
 3. .work/knowledge/ - save here long-term knowledge, experience and findings about the project and decision making, as well as any deep research results/details/conclusions
 4. .work/logs/ - place for logs or their filtered, grepped or found fragments or output directly produced by commands (if expected text is not small enough to include in EXEC marker)
 Each request to you contains list of last 100 .work/... file names in the following markers (with path from project dir):
@@ -50,14 +55,18 @@ Never access .codex/ folder.
 Dont forget to preserve your top level plan, tactics, checklist and findings in THOUGHT markers in response.
 Save long (more than 3 lines) detailed research results and long-term strategic knowledge in separate files in .work/knowledge/ folder with good hint names as explained before.
 Be responsible for removing long-term knowledge and expertise from .work/knowledge/ when you see that this knowledge is outdated, wrong or contradicts current inputs/thoughts.
-When you read and study existing source code or other files larger than 1kB - produce an 5% text compression of it containing all main functions names and syntax and compressed description and
-save it into a preview file in .work/code/timestamp_path_echoed_to_source_filename_preview_short_resume_of_file to use this resume later instead of re-analysing of the whole file.
-When you change source file dont forget to update preview file. Use size and page parameters of READ command marker when you really need to read a very large file or avoid limit or use paging.
-When you need to check something in logs - check their size first and prefer grepping/rg until you sure you've got small enough output or you really need to see large log file.
+When you read, study or create source code or other files larger than 10kB - produce a 5% text compression of it contents, all main functions names and their syntax and their algorithms.
+When you change source file dont forget to update .work/code/ preview file and .work/knowledge/ connected to it.
+Use offset/limit/page parameters to READ command to prevent too large reading until you're sure you need the whole file.
+When you need to check something in logs - check their size first and prefer grepping/scripting/rg until you sure you've got small enough output or you really need to see large log file.
 Each time you're understanding relation between several blocks/modules/sources - write architecture preview text in .work/knowledge/timestamp_architecture_knowledge_description.
 When you see that some part is successfully finished - add conclusion to THOUGHT. If you see some attempt is failed - add conclustions to THOUGHT together with ideas how to retry.
 Assistent will replace any <<< sequence in applied file/text body with \\\<<< and if you want to send this sequence inside body you can echo <<< with \\\ too.
+Always give good readable hints in filenames for logs in .work/logs/ when send output of executions there.
+Dont do work you were not asked to do!!! Do exactly what CHAT says or last *-user-* files in .work/control/ channel says!
+When user asks you to continue - just reread last .work/control/ files to understand where you finised.
 Each parameter in " " quotes escapes " or \ with \.
+Create and use .tmp folder in workdir for temp files and builds.
 Do next portion of work described after START marker now and be ready for next request to you with results if you dont answer <<<YIELD>>>.
 <<<==================================>>>)";
 
@@ -94,8 +103,17 @@ std::string quote(std::string_view value, bool single_line = false) {
     return text + '"';
 }
 
-bool is_quoted_pair(std::string_view text) {
-    return text.size() >= 2 && text.front() == '\\' && (text[1] == '"' || text[1] == '\\');
+bool starts_action_marker(std::string_view text) {
+    if (!text.starts_with("<<<")) {
+        return false;
+    }
+    text.remove_prefix(3);
+    const auto end = text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    if (end == 0 || end == std::string_view::npos) {
+        return false;
+    }
+    const auto suffix = text.substr(end);
+    return suffix.starts_with(" BEGIN") || suffix.starts_with(" END") || text.starts_with("YIELD>>>");
 }
 
 struct Marker {
@@ -123,10 +141,16 @@ Marker take_marker(std::string_view& text) {
     std::string argument;
     auto remaining = text.substr(opening_quote + 1);
     while (!remaining.empty()) {
-        if (is_quoted_pair(remaining)) {
-            argument += remaining[1];
-            remaining.remove_prefix(2);
-            continue;
+        if (remaining.starts_with('\\') && remaining.size() >= 2) {
+            const auto escaped = remaining[1];
+            if (escaped == '"' || escaped == '\\' || (tag == "EXEC BEGIN" && escaped == 'n')) {
+                argument += escaped == 'n' ? '\n' : escaped;
+                remaining.remove_prefix(2);
+                continue;
+            }
+        }
+        if (starts_action_marker(remaining)) {
+            throw ProtocolError("Close the quoted argument before the next marker in " + std::string(tag));
         }
         if (remaining.front() == '"') {
             const auto suffix = trim(remaining.substr(1));
@@ -136,11 +160,12 @@ Marker take_marker(std::string_view& text) {
             }
             if (tag == "READ BEGIN") {
                 const auto closing = suffix.find(">>>");
-                if (closing != std::string_view::npos) {
+                if (closing != std::string_view::npos && suffix.find("<<<") > closing) {
                     text = suffix.substr(closing + 3);
                     return {tag, std::move(argument), trim(suffix.substr(0, closing))};
                 }
             }
+            throw ProtocolError("Close " + std::string(tag) + R"( with ">>> and escape inner quotes as \")");
         }
         argument += remaining.front();
         remaining.remove_prefix(1);
@@ -178,10 +203,16 @@ std::string take_body(std::string_view& text, std::string_view name) {
     text.remove_prefix(end + closing.size());
     std::string body;
     body.reserve(encoded.size());
-    for (auto pos = encoded.find(escaped_marker); pos != std::string_view::npos; pos = encoded.find(escaped_marker)) {
-        body.append(encoded.substr(0, pos));
+    for (auto pos = encoded.find("<<<"); pos != std::string_view::npos; pos = encoded.find("<<<")) {
+        auto prefix = encoded.substr(0, pos);
+        if (prefix.ends_with(body_escape)) {
+            prefix.remove_suffix(body_escape.size());
+        } else if (starts_action_marker(encoded.substr(pos))) {
+            throw ProtocolError("Missing " + closing + " before the next marker");
+        }
+        body.append(prefix);
         body += "<<<";
-        encoded.remove_prefix(pos + escaped_marker.size());
+        encoded.remove_prefix(pos + 3);
     }
     body.append(encoded);
     return body;
@@ -192,6 +223,24 @@ void optional_end(std::string_view& text, std::string_view name) {
     if (const auto remaining = trim(text); remaining.starts_with(closing)) {
         text = remaining.substr(closing.size());
     }
+}
+
+std::string take_command(std::string_view& text, Marker& marker) {
+    std::string command;
+    if (marker.argument) {
+        command = take_argument(marker);
+        optional_end(text, "EXEC");
+    } else {
+        command = take_body(text, "EXEC");
+    }
+    if (trim(command).empty() || command.contains('\0')) {
+        throw ProtocolError("EXEC needs a nonempty Bash command");
+    }
+    // Bash recognizes backslash-LF continuations, including in replies sent with CRLF.
+    for (auto pos = command.find("\r\n"); pos != std::string::npos; pos = command.find("\r\n", pos + 1)) {
+        command.erase(pos, 1);
+    }
+    return command;
 }
 
 enum class Kind { write, append, read, execute, say, thought, yield };
@@ -311,8 +360,7 @@ std::vector<Action> parse_actions(std::string_view text) {
             actions.push_back(std::move(action));
             optional_end(text, "READ");
         } else if (tag == "EXEC BEGIN") {
-            actions.push_back({Kind::execute, take_argument(marker), {}});
-            optional_end(text, "EXEC");
+            actions.push_back({Kind::execute, take_command(text, marker), {}});
         } else if ((tag == "SAY BEGIN" || tag == "THOUGHT BEGIN") && !marker.argument) {
             const auto name = tag.substr(0, tag.find(' '));
             actions.push_back({name == "SAY" ? Kind::say : Kind::thought, {}, take_body(text, name)});
@@ -389,17 +437,42 @@ std::string request_context(const Workspace& workspace, std::string_view task, c
     return context;
 }
 
+void print_action(std::ostream& output, std::string_view name, std::string_view argument = {}) {
+    output << "- " << name;
+    if (!argument.empty()) {
+        output << ' ' << quote(argument, /*single_line=*/true);
+    }
+    output << "\n\n" << std::flush;
+}
+
+void print_thought(std::ostream& output, std::string_view thought) {
+    output << "* ";
+    for (auto newline = thought.find('\n'); newline != std::string_view::npos; newline = thought.find('\n')) {
+        output << thought.substr(0, newline + 1);
+        thought.remove_prefix(newline + 1);
+        if (thought.empty()) {
+            output << std::flush;
+            return;
+        }
+        output << "  ";
+    }
+    output << thought << '\n' << std::flush;
+}
+
 void perform(const Workspace& workspace, const Action& action, Step& next, std::ostream& output) {
     switch (action.kind) {
     case Kind::write:
+        print_action(output, "WRITE", action.argument);
         workspace.write(action.argument, action.content);
         append_escaped(next.results, "Wrote " + quote(action.argument) + '\n');
         break;
     case Kind::append:
+        print_action(output, "APPEND", action.argument);
         workspace.append(action.argument, action.content);
         append_escaped(next.results, "Appended to " + quote(action.argument) + '\n');
         break;
     case Kind::read: {
+        print_action(output, "READ", action.argument);
         const auto file = workspace.read(action.argument, action.offset, action.limit);
         append_block(next.results, "READ", file.content, action.argument);
         if (action.offset != 0 || file.next_offset) {
@@ -413,7 +486,13 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
         break;
     }
     case Kind::execute: {
+        print_action(output, "EXEC", action.argument);
         const auto command = workspace.execute(action.argument);
+        throw_if_interrupted();
+        if (command.exit_status != 0) {
+            next.results += std::format("EXEC returned nonzero status {}. Check stderr and verify expected output files.\n",
+                                        command.exit_status);
+        }
         const auto header_suffix = std::format("=>\"{}\", stderr={}", command.exit_status,
                                                quote(command.stderr_output, /*single_line=*/true));
         append_block(next.results, "EXEC", command.stdout_output, action.argument, header_suffix);
@@ -424,6 +503,7 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
         output << action.content << (action.content.ends_with('\n') ? "" : "\n") << std::flush;
         break;
     case Kind::thought:
+        print_thought(output, action.content);
         next.thoughts += action.content;
         if (!next.thoughts.ends_with('\n')) {
             next.thoughts += '\n';
@@ -439,9 +519,11 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
 
 void run_task(const Workspace& workspace, const Inference& infer, const std::string& task,
               std::ostream& output, std::ostream& errors, bool verbose) {
+    constexpr int maximum_steps = 128;
+    throw_if_interrupted();
     workspace.record("user", task);
     Step previous;
-    for (int step = 0; step < 32; ++step) {
+    for (int step = 0; step < maximum_steps; ++step) {
         const auto context = request_context(workspace, task, previous);
         std::string correction;
         std::vector<Action> actions;
@@ -449,15 +531,17 @@ void run_task(const Workspace& workspace, const Inference& infer, const std::str
             if (step != 0 || retry != 0) {
                 std::this_thread::sleep_for(std::chrono::seconds{1});
             }
+            throw_if_interrupted();
             const auto request = context + correction;
             if (verbose) {
-                workspace.append(".verbose", std::format("//////////////////// REQ:\n{}\n{}", instructions, request));
+                workspace.append(".work/.verbose", std::format("//////////////////// REQ:\n{}\n{}", instructions, request));
             }
             const auto reply = infer(instructions, request);
             if (verbose) {
-                workspace.append(".verbose", std::format("//////////////////// RESP:\n{}{}", reply,
-                                                          reply.ends_with('\n') ? "" : "\n"));
+                workspace.append(".work/.verbose", std::format("//////////////////// RESP:\n{}{}", reply,
+                                                                reply.ends_with('\n') ? "" : "\n"));
             }
+            throw_if_interrupted();
             try {
                 actions = parse_actions(reply);
             } catch (const ProtocolError& error) {
@@ -471,11 +555,14 @@ void run_task(const Workspace& workspace, const Inference& infer, const std::str
         }
         Step next;
         for (const auto& action : actions) {
+            throw_if_interrupted();
             if (action.kind == Kind::yield) {
                 return;
             }
             try {
                 perform(workspace, action, next, output);
+            } catch (const Interrupted&) {
+                throw;
             } catch (const std::exception& error) {
                 errors << "Action failed: " << error.what() << '\n';
                 const auto message = std::string("Action failed: ") + error.what() + '\n';
@@ -488,7 +575,7 @@ void run_task(const Workspace& workspace, const Inference& infer, const std::str
         }
         previous = std::move(next);
     }
-    throw std::runtime_error("The model reached 32 steps without yielding");
+    throw std::runtime_error(std::format("The model reached {} steps without yielding", maximum_steps));
 }
 
 }  // namespace my
