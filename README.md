@@ -52,12 +52,14 @@ A reply can overwrite or append files, request reads, run Bash commands, carry f
 
 Request a file with `<<<READ BEGIN "path">>>` or use its channel marker, such as `<<<CODE BEGIN "filename">>>`. To page through a file, use `<<<READ BEGIN "path" size="32768" page="1" offset="0">>>`. `page` is zero-based, and the read starts at `offset + page * size`. All three parameters are optional. The default size is 64 KiB, the maximum is 256 KiB, and `page` and `offset` default to zero. The older `limit` spelling is an alias for `size`.
 
+Every `READ` result includes `size`, `page`, and the original base `offset` in the opening marker, with defaults filled in. The size is the requested byte count, even when fewer bytes remain at the end of the file.
+
 For a short command, use `<<<EXEC BEGIN "pwd">>>`. Inside the quoted argument, use real line breaks or `\n` for newlines. Escape double quotes as `\"` and backslashes as `\\`. A malformed marker triggers a retry of the whole reply before any actions run.
 
 For multiline commands, write Bash directly in an `EXEC` body. A trailing `\` continues a command on the next line. Separate commands run together in one `( ... )` group, share shell variables and produce a single result with the last command’s exit status.
 
 ```text
-<<<EXEC BEGIN>>>
+<<<EXEC BEGIN limit="32768">>>
 name="example"
 printf '%s\n' \
     "$name" > .work/logs/example.log
@@ -65,7 +67,11 @@ cat .work/logs/example.log
 <<<EXEC END>>>
 ```
 
-Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr="">>>`. A nonzero exit status also produces a notice before the marker. The marker carries up to 8 KiB of stderr with escaped line breaks. The body contains only stdout when it fits within 8 KiB. The full log records stdout followed by a labeled stderr section.
+The optional `limit` sets the number of bytes returned from each stream independently. It defaults to 32 KiB (32768 bytes) and accepts positive integer byte counts. The quoted form also accepts it, for example `<<<EXEC BEGIN "pwd" limit="1024">>>`.
+
+Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr="", limit="32768">>>`. The header echoes the original command and stderr on one line, escaping double quotes, backslashes, and control characters. A nonzero exit status also produces a notice before the marker. The body contains only stdout.
+
+When output exceeds the limit, the model receives the first bytes and the header includes the full command log path in `log`. For each truncated stream, `stdout_bytes` or `stderr_bytes` gives its total size. Pass `stdout_offset` or `stderr_offset` as the byte offset in a `READ` of that log with `page="0"` to resume at the first omitted byte.
 
 Each user message and `SAY` block gets its own file in `.work/control`, with a UTC timestamp and up to its first 20 words in the filename. Each `THOUGHT` block is saved in full there as `<UTC-timestamp>-thought_<first-10-words>_<PID>.txt`. Control filenames replace path separators with underscores. Read the saved message to recover the original paths.
 

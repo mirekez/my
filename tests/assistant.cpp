@@ -53,6 +53,89 @@ void check_responses() {
     check(rejected, "A disconnected stream must not execute a partial answer");
 }
 
+void check_write_recovery() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    const std::vector<std::string> replies{
+        "<<<WRITE BEGIN \"invalid.txt\">>>bad\n>>> <<<YIELD>>>",
+        "<<<WRITE BEGIN \"invalid.txt\">>>bad\n>>>\n\n<<<YIELD>>>",
+        R"(<<<WRITE BEGIN "adjacent.txt">>>
+one
+>>><<<WRITE BEGIN "newline.txt">>>
+two
+>>>
+<<<WRITE BEGIN "literal.txt">>>
+>>>
+more text
+>>>
+<<<WRITE END>>>
+<<<WRITE BEGIN "final.txt">>>
+three
+>>>)",
+        "<<<YIELD>>>",
+    };
+    std::size_t step = 0;
+    const my::Inference fake = [&](std::string_view, std::string_view context) {
+        if (step == 1 || step == 2) {
+            check(context.contains("Reply format error: Missing") && !my::fs::exists(directory.path / "invalid.txt"),
+                  "Whitespace other than a single newline must not close a WRITE");
+        }
+        return replies.at(step++);
+    };
+    std::ostringstream output, errors;
+    my::run_task(workspace, fake, "Recover WRITE terminators", output, errors);
+    check(step == replies.size() && errors.str().empty(), "WRITE recovery failed");
+    check(workspace.read("adjacent.txt", 0, 100).content == "one\n" &&
+          workspace.read("newline.txt", 0, 100).content == "two\n" &&
+          workspace.read("final.txt", 0, 100).content == "three\n",
+          "Bare WRITE terminators must preserve the file bytes and subsequent actions");
+    check(workspace.read("literal.txt", 0, 100).content == ">>>\nmore text\n>>>\n",
+          "An explicit WRITE END must preserve literal >>> lines");
+}
+
+void check_exec_limit() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    const std::vector<std::string> replies{
+        R"(<<<EXEC BEGIN limit="0">>>touch invalid<<<EXEC END>>>)",
+        R"(<<<EXEC BEGIN limit="4" limit="8">>>touch invalid<<<EXEC END>>>)",
+        R"(<<<EXEC BEGIN limit="4">>>
+printf abcdef
+printf 1234567 >&2
+<<<EXEC END>>>
+<<<EXEC BEGIN "printf 1234" limit="4">>>
+<<<EXEC BEGIN>>>printf '%032769d' 0<<<EXEC END>>>)",
+        "<<<YIELD>>>",
+    };
+    std::size_t step = 0;
+    const my::Inference fake = [&](std::string_view prompt, std::string_view context) {
+        check(prompt.contains("32 KiB") && prompt.contains(R"(<<<EXEC BEGIN limit="32768">>>)"),
+              "The model needs the EXEC syntax and default limit");
+        if (step == 1 || step == 2) {
+            check(context.contains("Reply format error") && !my::fs::exists(directory.path / "invalid"),
+                  "Invalid EXEC limits must fail before execution");
+        }
+        if (step == 3) {
+            const std::regex header(R"re(stderr="1234", limit="4", log="([^"]+)", stdout_bytes="6", stdout_offset="(\d+)", stderr_bytes="7", stderr_offset="(\d+)">>>\nabcd<<<EXEC END>>>)re");
+            std::cmatch match;
+            check(std::regex_search(context.data(), context.data() + context.size(), match, header),
+                  "Truncated EXEC results must identify both streams and the full log");
+            check(workspace.read(match[1].str(), std::stoull(match[2].str()), 2).content == "ef" &&
+                  workspace.read(match[1].str(), std::stoull(match[3].str()), 3).content == "567",
+                  "EXEC continuation offsets must point at the first omitted byte of each stream");
+            check(context.contains(R"(<<<EXEC BEGIN "printf 1234"=>"0", stderr="", limit="4">>>
+1234<<<EXEC END>>>)"), "An exact fit must not report truncation");
+            check(context.contains(R"(stdout_bytes="32769")") &&
+                  context.contains("\n" + std::string(32768, '0') + "<<<EXEC END>>>"),
+                  "Default EXEC truncation must retain the first 32 KiB");
+        }
+        return replies.at(step++);
+    };
+    std::ostringstream output, errors;
+    my::run_task(workspace, fake, "Check EXEC limits", output, errors);
+    check(step == replies.size() && errors.str().empty(), "EXEC limit checks failed");
+}
+
 void check_command_markers() {
     const TestDirectory directory;
     const my::Workspace workspace(directory.path, directory.path / ".codex");
@@ -79,10 +162,12 @@ printf '%s:%s\n' "$label" "$BASH_SUBSHELL"
 cat <<'END'
 raw \n and "quotes"
 END
-printf 'group error\n' >&2
+printf 'group "error"\t%s\n' 'a\b' >&2
 exit 9
 <<<EXEC END>>>
-<<<EXEC BEGIN>>>
+)"
+        "<<<EXEC BEGIN>>>\r\nprintf 'crlf' \\\r\n    >&2\r\n<<<EXEC END>>>\r\n"
+        R"(<<<EXEC BEGIN>>>
 printf '%s\n' "${label-unset}"
 <<<EXEC END>>>
 <<<WRITE BEGIN "literal\n.txt">>>text<<<WRITE END>>>
@@ -91,7 +176,9 @@ printf '%s\n' "${label-unset}"
     };
     std::size_t step = 0;
     const my::Inference fake = [&](std::string_view prompt, std::string_view context) {
-        check(prompt.contains("path separators replaced by underscores"), "Missing control filename guidance");
+        check(prompt.contains(".work/control/") &&
+              prompt.contains(R"(<<<READ BEGIN "path/filename" size="32768" page="N" offset="MMMM">>>)"),
+              "Missing control channel or READ parameter guidance");
         if (step == 1 || step == 2) {
             check(context.contains("Reply format error: Close EXEC BEGIN") && context.contains("Reissue"),
                   "An incomplete EXEC must trigger a full batch retry");
@@ -100,23 +187,27 @@ printf '%s\n' "${label-unset}"
                   "Malformed EXEC ran part of its batch");
         }
         if (step == 3) {
-            check(context.contains(R"(<<<READ BEGIN ".work/logs/result.log">>>
+            check(context.contains(R"(<<<READ BEGIN ".work/logs/result.log" size="512" page="0" offset="0">>>
 first line
 literal \n
 last line
 <<<READ END>>>)"), "Escaped command newlines or shell backslashes changed the heredoc");
             check(context.contains("EXEC returned nonzero status 1.") &&
-                  context.contains(R"(<<<EXEC BEGIN "test -f missing-file"=>"1", stderr="">>>
+                  context.contains(R"(<<<EXEC BEGIN "test -f missing-file"=>"1", stderr="", limit="32768">>>
 <<<EXEC END>>>)"), "A silent command failure needs a notice outside the stdout body");
             check(context.contains("\nhere string\n<<<EXEC END>>>"), "A Bash here string was parsed as a marker");
             check(context.contains("\none:two\n<<<EXEC END>>>") && context.contains("\nthree:four\n<<<EXEC END>>>"),
                   "Backslash continuations must work in raw and quoted EXEC commands");
-            check(context.contains(R"(=>"9", stderr="group error\n">>>
+            check(context.contains(R"(<<<EXEC BEGIN "label=\"grouped\"\nprintf '%s:%s\\n' \"$label\" \"$BASH_SUBSHELL\"\n)"
+                                   R"(cat <<'END'\nraw \\n and \"quotes\"\nEND\nprintf 'group \"error\"\\t%s\\n' 'a\\b' >&2\n)"
+                                   R"(exit 9\n"=>"9", stderr="group \"error\"\ta\\b\n", limit="32768">>>
 grouped:1
 raw \n and "quotes"
 <<<EXEC END>>>)"), "A multiline EXEC must use one Bash group and preserve heredocs, stderr and status");
+            check(context.contains(R"(<<<EXEC BEGIN "printf 'crlf' \\\r\n    >&2\r\n"=>"0", stderr="crlf", limit="32768">>>
+<<<EXEC END>>>)"), "The EXEC header must preserve the original line endings and backslash");
             check(context.contains("\nunset\n<<<EXEC END>>>"), "Separate EXEC actions shared shell variables");
-            check(context.contains(R"(<<<READ BEGIN "literal\\n.txt">>>
+            check(context.contains(R"(<<<READ BEGIN "literal\\n.txt" size="65536" page="0" offset="0">>>
 text<<<READ END>>>)"), "EXEC newline decoding changed a file path");
         }
         return replies.at(step++);
@@ -167,7 +258,7 @@ hello
 <<<READ BEGIN ".work/code/example.txt" size="2" page="1" offset="1">>>
 <<<READ BEGIN ".work/code/file with spaces.txt" offset="3" page="1" size="3">>>
 <<<READ BEGIN ".work/code/file with spaces.txt" size="3" page="0">>>
-<<<READ BEGIN ".codex/auth.json">>>
+<<<READ BEGIN ".codex/auth.json" size="100" page="2" offset="7">>>
 <<<EXEC BEGIN "test -f .work/code/example.txt && test -d \"$MY_TEST_EXEC_DIR\" && printf 'external\n' > \"$MY_TEST_EXEC_DIR/exec.txt\" && printf 'shell-ok\n' && printf '%s\n' 'warning \"quoted\" \\path' 'second line' >&2">>>
 <<<EXEC BEGIN "printf '%09000d' 0
 exit 7">>><<<EXEC END>>>
@@ -213,7 +304,7 @@ Full message<<<SAY END>>><<<YIELD>>>
         }
     }
     check(!my::fs::exists(directory.path / ".verbose"), "Verbose output belongs inside .work");
-    check(workspace.read(".work/.verbose", 0, 64 * 1024).content == transcript,
+    check(workspace.read(".work/.verbose", 0, transcript.size() + 1).content == transcript,
           "Verbose log must contain complete requests and replies, including the protocol retry");
     check(!my::fs::exists(directory.path / "not-created.txt"), "Malformed batch performed an action");
     check(!my::fs::exists(directory.path / "overflow-not-created.txt"), "An overflowing READ performed an action");
@@ -226,24 +317,30 @@ Full message<<<SAY END>>><<<YIELD>>>
           "Missing next intro");
     check(workspace.read(".work/code/example.txt", 0, 4096).content ==
           "hello\n<<<WRITE END>>>\n<<<<WRITE END>>>\ntail", "Write or append changed file bytes");
-    check(results.contains(R"(<<<READ BEGIN ".work/code/example.txt">>>
+    check(results.contains(R"(<<<READ BEGIN ".work/code/example.txt" size="65536" page="0" offset="0">>>
 hello
 \\\<<<WRITE END>>>
 \\\<<<<WRITE END>>>
 tail<<<READ END>>>)"), "Read lost the file or marker escaping");
-    check(results.contains("<<<READ BEGIN \".work/code/file with spaces.txt\">>>\nnew file<<<READ END>>>"),
+    check(results.contains(R"(<<<READ BEGIN ".work/code/file with spaces.txt" size="65536" page="0" offset="0">>>
+new file<<<READ END>>>)"),
           "Channel read or append to a new path failed");
-    check(results.contains("el<<<READ END>>>") && results.contains(R"(size="2" offset="3")"),
+    check(results.contains(R"(<<<READ BEGIN ".work/code/example.txt" size="2" page="0" offset="1">>>
+el<<<READ END>>>)") && results.contains(R"(size="2" offset="3")"),
           "The legacy byte range must advise the next offset and preserve the page size");
-    check(results.contains("<<<READ BEGIN \".work/code/example.txt\">>>\nlo<<<READ END>>>") &&
+    check(results.contains(R"(<<<READ BEGIN ".work/code/example.txt" size="2" page="1" offset="1">>>
+lo<<<READ END>>>)") &&
           results.contains(R"(size="2" offset="5")"), "READ must combine the page, size, and byte offset");
-    check(results.contains("<<<READ BEGIN \".work/code/file with spaces.txt\">>>\nle<<<READ END>>>"),
+    check(results.contains(R"(<<<READ BEGIN ".work/code/file with spaces.txt" size="3" page="1" offset="3">>>
+le<<<READ END>>>)"),
           "READ must stop at EOF on the last page");
-    check(results.contains("<<<READ BEGIN \".work/code/file with spaces.txt\">>>\nnew<<<READ END>>>"),
+    check(results.contains(R"(<<<READ BEGIN ".work/code/file with spaces.txt" size="3" page="0" offset="0">>>
+new<<<READ END>>>)"),
           "READ page zero must start at the beginning by default");
-    check(results.contains("<<<READ BEGIN \".codex/auth.json\">>>\nAction failed:") && !results.contains("test credential"),
+    check(results.contains(R"(<<<READ BEGIN ".codex/auth.json" size="100" page="2" offset="7">>>
+Action failed:)") && !results.contains("test credential"),
           "Read allowed credentials into model context");
-    check(results.contains(R"(=>"0", stderr="warning \"quoted\" \\path\nsecond line\n">>>
+    check(results.contains(R"(=>"0", stderr="warning \"quoted\" \\path\nsecond line\n", limit="32768">>>
 shell-ok
 <<<EXEC END>>>)"), "The result must put escaped stderr in the header and only stdout in the body");
     std::ifstream external_output(external_directory.path / "exec.txt");
@@ -251,10 +348,11 @@ shell-ok
     check(std::getline(external_output, external_line) && external_line == "external",
           "EXEC must inherit the environment and write outside the workspace");
     ::unsetenv("MY_TEST_EXEC_DIR");
-    check(results.contains(R"(<<<EXEC BEGIN "printf '%09000d' 0
-exit 7"=>"7", stderr="">>>
-<<<EXEC END>>>)"), "Large stdout must leave an empty body with the exit code and stderr in the header");
-    check(results.contains("=>\"3\", stderr=\"" + std::string(8192, ' ') + "\">>>\nstdout small<<<EXEC END>>>"),
+    check(results.contains(R"(<<<EXEC BEGIN "printf '%09000d' 0\nexit 7"=>"7", stderr="", limit="32768">>>)" +
+                           std::string("\n") + std::string(9000, '0') + "<<<EXEC END>>>"),
+          "The default EXEC limit must return stdout larger than 8 KiB");
+    check(results.contains("=>\"3\", stderr=\"" + std::string(9000, ' ') +
+                           "stderr tail\\n\", limit=\"32768\">>>\nstdout small<<<EXEC END>>>"),
           "Large stderr must leave stdout inline without labels or an added newline");
     check(workspace.read(".work/logs/redirected-output.txt", 0, 4096).content == "saved output\n",
           "Shell redirects must still write to the file named in the command");
@@ -311,7 +409,7 @@ exit 7"=>"7", stderr="">>>
 
     my::run_task(workspace, fake, "New task", output, errors);
     check(output.str() == terminal, "A standalone YIELD must return silently");
-    check(workspace.read(".work/.verbose", 0, 64 * 1024).content == transcript,
+    check(workspace.read(".work/.verbose", 0, transcript.size() + 1).content == transcript,
           "Running without verbose must leave the transcript alone");
     check(requests.back().contains("<<<CHAT BEGIN>>>\nNew task<<<CHAT END>>>") &&
           !requests.back().contains("<<<THOUGHT BEGIN>>>") && !requests.back().contains("<<<EXEC BEGIN"),
@@ -331,6 +429,8 @@ exit 7"=>"7", stderr="">>>
 int main() {
     try {
         check_responses();
+        check_write_recovery();
+        check_exec_limit();
         check_command_markers();
         check_action_loop();
     } catch (const std::exception& error) {

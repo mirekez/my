@@ -28,10 +28,20 @@ struct FilePage {
     std::optional<std::size_t> next_offset;
 };
 
+inline constexpr std::size_t default_exec_limit = 32 * 1024;
+
+struct CommandRemainder {
+    std::size_t total_bytes;
+    std::size_t next_log_offset;
+};
+
 struct CommandResult {
     int exit_status;
     std::string stdout_output;
     std::string stderr_output;
+    fs::path log;
+    std::optional<CommandRemainder> stdout_remainder;
+    std::optional<CommandRemainder> stderr_remainder;
 };
 
 class Workspace {
@@ -44,7 +54,7 @@ public:
     void write(const fs::path& path, std::string_view content) const;
     void append(const fs::path& path, std::string_view content) const;
     void record(std::string_view role, std::string_view message) const;
-    [[nodiscard]] CommandResult execute(const std::string& command) const;
+    [[nodiscard]] CommandResult execute(const std::string& command, std::size_t limit = default_exec_limit) const;
 
 private:
     fs::path root_;

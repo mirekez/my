@@ -352,7 +352,7 @@ void Workspace::record(std::string_view role, std::string_view message) const {
     write(control / filename, std::string(message) + (message.ends_with('\n') ? "" : "\n"));
 }
 
-CommandResult Workspace::execute(const std::string& command) const {
+CommandResult Workspace::execute(const std::string& command, std::size_t limit) const {
     const auto log = fs::path(".work/logs") / (timestamp() + "-command.log");
     const auto directory = open_directory(root_, log.parent_path(), false);
     File file(::openat(directory.get(), log.filename().c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
@@ -368,7 +368,14 @@ CommandResult Workspace::execute(const std::string& command) const {
     const auto shell_header = "$ " + command + "\n";
     write_all(file.get(), shell_header);
 
-    const auto script = needs_command_group(command) ? "(\n" + command + "\n)" : command;
+    // Normalize CRLF for Bash continuations only in the script passed to the shell.
+    auto script = command;
+    for (auto pos = script.find("\r\n"); pos != std::string::npos; pos = script.find("\r\n", pos + 1)) {
+        script.erase(pos, 1);
+    }
+    if (needs_command_group(script)) {
+        script = "(\n" + script + "\n)";
+    }
     throw_if_interrupted();
     const auto child = ::fork();
     if (child < 0) {
@@ -391,32 +398,40 @@ CommandResult Workspace::execute(const std::string& command) const {
         ::_exit(126);
     }
     const auto status = wait_for_command(child);
-    constexpr std::size_t inline_limit = 8 * 1024;
-    auto stdout_output = read_at(file.get(), shell_header.size(), inline_limit + 1);
-    auto stderr_output = read_at(stderr_file.get(), 0, inline_limit + 1);
-    if (!stderr_output.empty()) {
-        if (::lseek(file.get(), 0, SEEK_END) < 0) {
-            fail("Append stderr to command log");
-        }
-        write_all(file.get(), "\n[stderr]\n");
-        write_all(file.get(), stderr_output);
+    const auto log_end = ::lseek(file.get(), 0, SEEK_END);
+    if (log_end < 0) {
+        fail("Measure command log");
     }
-    if (stderr_output.size() > inline_limit) {
-        auto offset = stderr_output.size();
-        while (true) {
-            const auto chunk = read_at(stderr_file.get(), offset, 64 * 1024);
+    const auto stderr_end = ::lseek(stderr_file.get(), 0, SEEK_END);
+    if (stderr_end < 0) {
+        fail("Measure command stderr");
+    }
+    const auto log_size = static_cast<std::size_t>(log_end);
+    const auto stdout_size = log_size > shell_header.size() ? log_size - shell_header.size() : 0;
+    const auto stderr_size = static_cast<std::size_t>(stderr_end);
+    CommandResult result{status, read_at(file.get(), shell_header.size(), std::min(limit, stdout_size)),
+                         read_at(stderr_file.get(), 0, std::min(limit, stderr_size)), log, {}, {}};
+    if (stdout_size > limit) {
+        result.stdout_remainder = CommandRemainder{stdout_size, shell_header.size() + limit};
+    }
+    if (stderr_size > 0) {
+        constexpr std::string_view separator = "\n[stderr]\n";
+        write_all(file.get(), separator);
+        write_all(file.get(), result.stderr_output);
+        if (stderr_size > limit) {
+            result.stderr_remainder = CommandRemainder{stderr_size, log_size + separator.size() + limit};
+        }
+        auto offset = result.stderr_output.size();
+        while (offset < stderr_size) {
+            const auto chunk = read_at(stderr_file.get(), offset, std::min<std::size_t>(64 * 1024, stderr_size - offset));
             if (chunk.empty()) {
-                break;
+                throw std::runtime_error("Unexpected end of command stderr");
             }
             write_all(file.get(), chunk);
             offset += chunk.size();
         }
-        stderr_output.resize(inline_limit);
     }
-    if (stdout_output.size() > inline_limit) {
-        stdout_output.clear();
-    }
-    return {status, std::move(stdout_output), std::move(stderr_output)};
+    return result;
 }
 
 }  // namespace my
