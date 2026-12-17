@@ -62,6 +62,7 @@ private:
 };
 
 inline constexpr std::string_view model = "gpt-6.2-sol";
+inline constexpr std::string_view default_reasoning = "medium";
 
 class TransientResponseError : public std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -72,12 +73,14 @@ class TransientResponseError : public std::runtime_error {
 
 class Responses {
 public:
-    explicit Responses(fs::path codex_home);
+    explicit Responses(fs::path codex_home, std::string_view effort = default_reasoning);
 
+    [[nodiscard]] std::string request_body(std::string_view instructions, std::string_view context) const;
     [[nodiscard]] std::string operator()(std::string_view instructions, std::string_view context) const;
 
 private:
     fs::path codex_home_;
+    std::string effort_;
 };
 
 using Inference = std::function<std::string(std::string_view, std::string_view)>;

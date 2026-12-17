@@ -240,17 +240,27 @@ std::string response_text(std::string_view payload) {
     throw TransientResponseError("The model returned no completed text to parse");
 }
 
-Responses::Responses(fs::path codex_home) : codex_home_(std::move(codex_home)) {}
+Responses::Responses(fs::path codex_home, std::string_view effort)
+    : codex_home_(std::move(codex_home)), effort_(effort) {
+    if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max") {
+        throw std::invalid_argument("--reasoning expects low, medium, high, xhigh or max");
+    }
+}
+
+std::string Responses::request_body(std::string_view instructions, std::string_view context) const {
+    const Json request{
+        {"model", model}, {"instructions", instructions}, {"stream", true}, {"store", false},
+        {"reasoning", {{"effort", effort_}}},
+        {"input", Json::array({Json{{"role", "user"}, {"content", context}}})},
+        {"tools", Json::array()}, {"tool_choice", "auto"}, {"parallel_tool_calls", true},
+    };
+    return request.dump(-1, ' ', false, Json::error_handler_t::replace);
+}
 
 std::string Responses::operator()(std::string_view instructions, std::string_view context) const {
     static const CurlRuntime runtime;
     const auto credentials = load_credentials(codex_home_);
-    const Json request{
-        {"model", model}, {"instructions", instructions}, {"stream", true}, {"store", false},
-        {"input", Json::array({Json{{"role", "user"}, {"content", context}}})},
-        {"tools", Json::array()}, {"tool_choice", "auto"}, {"parallel_tool_calls", true},
-    };
-    const auto body = request.dump(-1, ' ', false, Json::error_handler_t::replace);
+    const auto body = request_body(instructions, context);
     Headers headers;
     headers.add("Content-Type: application/json");
     headers.add("Accept: text/event-stream");

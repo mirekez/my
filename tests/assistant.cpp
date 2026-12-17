@@ -36,6 +36,26 @@ public:
     my::fs::path path;
 };
 
+void check_reasoning() {
+    const my::Responses defaults(".");
+    check(defaults.request_body("intro", "task").contains(R"("reasoning":{"effort":"medium"})"),
+          "Expected medium reasoning by default");
+    for (const auto level : {"low", "medium", "high", "xhigh", "max"}) {
+        const my::Responses responses(".", level);
+        const auto body = responses.request_body("intro", "task");
+        check(body.contains(std::string(R"("reasoning":{"effort":")") + level + R"("})") &&
+              body.contains(R"("instructions":"intro")") && body.contains(R"("content":"task")"),
+              "Reasoning effort must be a request option and leave the prompt unchanged");
+    }
+    for (const auto invalid : {"", "none", "unknown"}) {
+        try {
+            (void)my::Responses(".", invalid);
+            throw std::runtime_error("Accepted an unsupported reasoning effort");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+}
+
 void check_responses() {
     const auto response = R"({"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"first"},{"type":"output_text","text":" second"}]}]})";
     check(my::response_text(response) == "first second", "JSON response text was lost");
@@ -524,6 +544,7 @@ shell-ok
 
 int main() {
     try {
+        check_reasoning();
         check_responses();
         check_response_retries();
         check_write_recovery();

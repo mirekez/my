@@ -25,6 +25,8 @@ If `build/` was configured with Ninja, add `--fresh` to the CMake command above 
 
 Use `--once` for one request or start the chat for follow-up requests. `--workspace` selects an existing directory for file actions, commands, and `.work`. The workspace defaults to the launch directory, and credential lookup starts there regardless of `--workspace`.
 
+Use `--reasoning` to set the model's [reasoning effort](https://developers.openai.com/api/docs/guides/reasoning) for every request in the session. The available levels are `low`, `medium` (default), `high`, `xhigh` and `max`. Higher levels can take longer and use more tokens. For example, run `./build/my --workspace build/calculator-demo --reasoning high` for a difficult debugging session. This sets the Responses API field `reasoning.effort`. The `THOUGHT` blocks remain visible progress notes that the assistant passes to the next step.
+
 The interactive prompt uses GNU Readline. Enter inserts a newline, and Shift+Enter or Alt+Enter submits the prompt. Use Alt+Enter on terminals that send the same key sequence for Enter and Shift+Enter. Submit `/quit` or send EOF to exit. Piped input submits one task per line.
 
 Use Up and Down to recall and edit previous prompts, or Ctrl+R to search backward. Each multiline prompt is one history entry. When you reopen a workspace, Readline loads its saved user messages from `.work/control`.

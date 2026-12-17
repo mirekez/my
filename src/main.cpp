@@ -197,12 +197,14 @@ int main(int argc, char* argv[]) {
     try {
         const auto launch_directory = my::fs::current_path();
         auto workspace_path = launch_directory;
+        auto reasoning = my::default_reasoning;
         std::optional<std::string> task;
         bool verbose = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view option(argv[i]);
             if (option == "--help") {
-                std::cout << "Usage: my [--workspace DIRECTORY] [--once TASK] [--verbose]\n"
+                std::cout << "Usage: my [--workspace DIRECTORY] [--once TASK] [--reasoning LEVEL] [--verbose]\n"
+                             "--reasoning sets model effort to low, medium (default), high, xhigh or max.\n"
                              "--verbose appends model requests and replies to .work/.verbose in the workspace.\n"
                              "Credentials are loaded from the nearest .codex/auth.json in the current directory or its parents.\n"
                              "In chat, Enter inserts a newline. Shift+Enter or Alt+Enter submits the prompt.\n"
@@ -215,6 +217,8 @@ int main(int argc, char* argv[]) {
                 workspace_path = argv[++i];
             } else if (option == "--once" && i + 1 < argc) {
                 task = argv[++i];
+            } else if (option == "--reasoning") {
+                reasoning = i + 1 < argc ? argv[++i] : "";
             } else if (option == "--verbose") {
                 verbose = true;
             } else {
@@ -226,10 +230,10 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("Task must contain text");
         }
         const auto codex_home = codex_home_for(launch_directory);
+        const my::Responses infer(codex_home, reasoning);
         const my::Workspace workspace(workspace_path, codex_home);
         enable_workspace_ssh(workspace_path, argc, argv);
         my::install_interrupt_handler();
-        const my::Responses infer(codex_home);
         if (task) {
             my::run_task(workspace, infer, *task, std::cout, std::cerr, verbose);
             return 0;
