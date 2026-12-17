@@ -17,6 +17,24 @@ namespace {
 
 using Json = nlohmann::json;
 
+bool transient_transfer_error(CURLcode code) {
+    switch (code) {
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_GOT_NOTHING:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+        return true;
+    default:
+        return false;
+    }
+}
+
 constexpr std::string_view chatgpt_base = "https://chatgpt.com/backend-api/";
 constexpr std::string_view api_url = "https://api.openai.com/v1/responses";
 
@@ -219,7 +237,7 @@ std::string response_text(std::string_view payload) {
             return complete;
         }
     }
-    throw std::runtime_error("The model returned no completed text to parse");
+    throw TransientResponseError("The model returned no completed text to parse");
 }
 
 Responses::Responses(fs::path codex_home) : codex_home_(std::move(codex_home)) {}
@@ -267,12 +285,19 @@ std::string Responses::operator()(std::string_view instructions, std::string_vie
     const auto code = curl_easy_perform(client.get());
     throw_if_interrupted();
     if (code != CURLE_OK) {
-        throw std::runtime_error(std::string("Responses HTTPS request failed: ") + curl_easy_strerror(code));
+        const auto message = std::string("Responses HTTPS request failed: ") + curl_easy_strerror(code);
+        if (transient_transfer_error(code)) {
+            throw TransientResponseError(message);
+        }
+        throw std::runtime_error(message);
     }
     long status = 0;
     curl_easy_getinfo(client.get(), CURLINFO_RESPONSE_CODE, &status);
     if (status < 200 || status >= 300) {
         auto error = "Responses endpoint returned HTTP " + std::to_string(status);
+        if (status == 408 || status == 500 || status == 502 || status == 503 || status == 504) {
+            throw TransientResponseError(error);
+        }
         if (status == 401) {
             error += " (refresh the saved login using Codex)";
         }

@@ -5,6 +5,7 @@
 #include <functional>
 #include <iosfwd>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +62,10 @@ private:
 };
 
 inline constexpr std::string_view model = "gpt-6.2-sol";
+
+class TransientResponseError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 [[nodiscard]] std::string timestamp();
 [[nodiscard]] std::string response_text(std::string_view payload);

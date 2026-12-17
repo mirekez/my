@@ -1,5 +1,6 @@
 #include "assistant.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -51,6 +52,36 @@ void check_responses() {
         rejected = true;
     }
     check(rejected, "A disconnected stream must not execute a partial answer");
+}
+
+void check_response_retries() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    std::ostringstream output, errors;
+    std::string failed_request;
+    int calls = 0;
+    const my::Inference infer = [&](std::string_view, std::string_view request) -> std::string {
+        switch (++calls) {
+        case 1:
+            return R"(<<<APPEND BEGIN "steps.txt">>>once<<<APPEND END>>>)";
+        case 2:
+            failed_request = request;
+            return my::response_text(R"(data: {"type":"response.output_text.delta","delta":"<<<SAY BEGIN>>>partial<<<SAY END>>>"})");
+        case 3:
+            check(request == failed_request, "Network retry changed the model input");
+            return "<<<SAY BEGIN>>>complete<<<SAY END>>><<<YIELD>>>";
+        default:
+            throw std::runtime_error("Unexpected model call");
+        }
+    };
+    my::run_task(workspace, infer, "Retry disconnected stream", output, errors, true);
+    check(calls == 3 && errors.str().contains("attempt 2/3"), "A disconnected stream must trigger a retry");
+    check(workspace.read("steps.txt", 0, 100).content == "once", "Retry repeated a completed action");
+    check(output.str().ends_with("complete\n") && !output.str().contains("partial"),
+          "A failed stream leaked into the completed reply");
+    const auto log = workspace.read(".work/.verbose", 0, 256 * 1024).content;
+    check(log.find(failed_request) != std::string::npos && log.find(failed_request) != log.rfind(failed_request),
+          "Verbose logging must include the repeated request");
 }
 
 void check_write_recovery() {
@@ -217,6 +248,69 @@ text<<<READ END>>>)"), "EXEC newline decoding changed a file path");
     check(step == replies.size() && errors.str().empty(), "Command marker replay failed");
 }
 
+void check_control_filenames() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    const std::string message = "Read  ~/src/a~b.cpp and /tmp/test";
+    for (const auto role : {"user", "assistant", "thought"}) {
+        workspace.record(role, message);
+    }
+    const auto paths = workspace.inventory(my::work_channels[0]);
+    check(paths.size() == 3, "Expected a control file for each role");
+    for (const auto& path : paths) {
+        const auto name = path.filename().string();
+        check(name.contains("Read  ~~~src~a~~b.cpp and ~tmp~test"), "Incorrect control filename escaping");
+        check(workspace.read(path, 0, 1024).content == (name.contains("-thought_") ? message : message + "\n"),
+              "Filename escaping changed the saved message");
+    }
+    const std::string special = "  a\\b:c*d?e\"f<g>h|i\tj\nk" + std::string(1, '\0') + "l\x7f  ";
+    workspace.record("assistant", special);
+    const auto sanitized = workspace.inventory(my::work_channels[0]);
+    check(std::ranges::any_of(sanitized, [&](const auto& path) {
+        return path.filename().string().ends_with("-assistant-a-b-c-d-e-f-g-h-i-j-k-l-.txt") &&
+               workspace.read(path, 0, 1024).content == special + "\n";
+    }), "Prohibited characters should become hyphens only in the filename");
+    std::string words;
+    std::string first40;
+    for (int i = 1; i <= 41; ++i) {
+        words += (i == 1 ? "" : " ") + std::to_string(i);
+        if (i == 40) first40 = words;
+    }
+    for (const auto role : {"user", "assistant", "thought"}) {
+        workspace.record(role, words);
+    }
+    const auto titles = workspace.inventory(my::work_channels[0]);
+    for (const auto& expected : {"-user-" + first40 + ".txt", "-assistant-" + first40 + ".txt",
+                                 "-thought_" + first40 + "_"}) {
+        check(std::ranges::any_of(titles, [&](const auto& path) {
+            return path.filename().string().contains(expected);
+        }), "Incorrect word limit for a control filename");
+    }
+
+    const std::string long_message(500, 'a');
+    for (const auto role : {"user", "assistant", "thought"}) {
+        workspace.record(role, long_message);
+    }
+    std::string prefix;
+    int long_titles = 0;
+    for (const auto& path : workspace.inventory(my::work_channels[0])) {
+        const auto name = path.filename().string();
+        if (name.contains(std::string(191, 'a'))) {
+            ++long_titles;
+            if (name.contains("-user-")) {
+                prefix = name.substr(name.find("-user-") + std::string_view("-user-").size());
+                prefix.resize(prefix.size() - std::string_view(".txt").size() - 1);
+            }
+        }
+    }
+    check(long_titles == 3 && !prefix.empty(), "All control filenames should use the extra space");
+    workspace.record("user", prefix + "~end");
+    const auto files = workspace.inventory(my::work_channels[0]);
+    check(std::ranges::any_of(files, [&](const auto& path) {
+        return path.filename().string().ends_with("-user-" + prefix + ".txt");
+    }), "Truncation split a doubled tilde");
+}
+
 void check_action_loop() {
     const TestDirectory directory;
     const TestDirectory external_directory;
@@ -226,7 +320,7 @@ void check_action_loop() {
     my::fs::create_directory(codex);
     std::ofstream(codex / "auth.json") << "test credential";
     const my::Workspace workspace(directory.path, codex);
-    constexpr auto previous_task = "Previous task content that must stay out of the next request";
+    constexpr auto previous_task = "Previous task content\nthat must stay out of the next request";
     workspace.record("user", previous_task);
     for (int i = 0; i <= 100; ++i) {
         workspace.write(".work/knowledge/" + std::to_string(i) + "-note.txt", "File contents stay local");
@@ -283,6 +377,8 @@ Full message<<<SAY END>>><<<YIELD>>>
         check(prompt.ends_with("\n<<<==================================>>>"), "The predefined prompt must supply the start marker");
         check(context.starts_with("UTC filename prefix: "), "The request context must begin directly with its data");
         check(!context.contains(previous_task), "Old task text leaked into the request");
+        check(context.contains("-user-Previous task content-that must stay out of the next request.txt\""),
+              "Control inventory must preserve spaces inside quoted filenames");
         check(!context.contains("File contents stay local"), "Inventory included unrequested file contents");
         check(context.contains("<<<CONTROL BEGIN>>>\n") && context.contains("<<<LOGS END>>>"), "Missing file inventories");
         requests.emplace_back(context);
@@ -393,19 +489,19 @@ shell-ok
         if (!std::regex_match(filename, match, thought_filename)) {
             continue;
         }
-        if (match[1] == "Inspect-file-reads-and-command-status-then-choose-next-step") {
+        if (match[1] == "Inspect file reads and command status-then choose next step later") {
             check(workspace.read(path, 0, 4096).content ==
                       "Inspect file reads and command status\nthen choose next step later\n",
                   "Thought file lost part of its multiline body");
             ++continuation_notes;
-        } else if (match[1] == "Final-note-without-newline") {
+        } else if (match[1] == "Final note without newline") {
             check(workspace.read(path, 0, 4096).content == "Final note without newline",
                   "Thought file changed its body");
             ++final_notes;
         }
     }
     check(continuation_notes == 1 && final_notes == 2,
-          "Thought files need a UTC prefix and distinct names with the first ten words");
+          "Thought files need a UTC prefix and distinct names with up to forty words");
 
     my::run_task(workspace, fake, "New task", output, errors);
     check(output.str() == terminal, "A standalone YIELD must return silently");
@@ -429,9 +525,11 @@ shell-ok
 int main() {
     try {
         check_responses();
+        check_response_retries();
         check_write_recovery();
         check_exec_limit();
         check_command_markers();
+        check_control_filenames();
         check_action_loop();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

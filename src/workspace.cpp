@@ -6,7 +6,6 @@
 #include <chrono>
 #include <csignal>
 #include <format>
-#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -111,28 +110,47 @@ std::string read_at(int fd, std::size_t offset, std::size_t limit) {
     return data;
 }
 
-std::string message_title(std::string_view message, int word_limit) {
-    std::istringstream words{std::string(message)};
+std::string message_title(std::string_view message, std::size_t max_bytes) {
+    constexpr int word_limit = 40;
+    constexpr std::string_view prohibited = "\\:*?\"<>|";
     std::string title;
-    std::string word;
-    for (int count = 0; count < word_limit && title.size() < 190 && words >> word; ++count) {
-        for (char& c : word) {
-            if (c == '/' || c == '\\' || static_cast<unsigned char>(c) < ' ' || c == '\x7f') {
-                c = '_';
-            }
+    int words = 0;
+    bool in_word = false;
+    std::size_t last_word_end = 0;
+    for (std::size_t i = 0; i < message.size();) {
+        const auto start = i++;
+        while (i < message.size() && (static_cast<unsigned char>(message[i]) & 0xc0) == 0x80) {
+            ++i;
         }
-        if (!title.empty()) {
-            title += '-';
-        }
-        auto end = std::min(190 - title.size(), word.size());
-        while (end < word.size() && end > 0 && (static_cast<unsigned char>(word[end]) & 0xc0) == 0x80) {
-            --end;
-        }
-        title.append(word, 0, end);
-        if (end < word.size()) {
+        const char c = message[start];
+        const bool whitespace = c == ' ' || (c >= '\t' && c <= '\r');
+        if (whitespace && words == word_limit) {
             break;
         }
+        if (whitespace && words == 0) {
+            continue;
+        }
+        if (!whitespace && !in_word) {
+            ++words;
+        }
+        in_word = !whitespace;
+        auto part = message.substr(start, i - start);
+        if (c == '/') {
+            part = "~";
+        } else if (c == '~') {
+            part = "~~";
+        } else if (prohibited.contains(c) || static_cast<unsigned char>(c) < ' ' || c == '\x7f') {
+            part = "-";
+        }
+        if (title.size() + part.size() > max_bytes) {
+            break;
+        }
+        title += part;
+        if (in_word) {
+            last_word_end = title.size();
+        }
     }
+    title.resize(last_word_end);
     return title.empty() ? "message" : title;
 }
 
@@ -343,13 +361,21 @@ void Workspace::append(const fs::path& path, std::string_view content) const {
 
 void Workspace::record(std::string_view role, std::string_view message) const {
     const fs::path control = ".work/control";
-    if (role == "thought") {
-        const auto filename = std::format("{}-thought_{}_{}.txt", timestamp(), message_title(message, 10), ::getpid());
-        write(control / filename, message);
-        return;
+    const bool thought = role == "thought";
+    const auto prefix = std::format("{}-{}{}", timestamp(), role, thought ? '_' : '-');
+    const auto suffix = thought ? std::format("_{}.txt", ::getpid()) : ".txt";
+    const auto name_max = ::pathconf((root_ / control).c_str(), _PC_NAME_MAX);
+    const std::size_t filename_limit = name_max > 0 ? static_cast<std::size_t>(name_max) : 255;
+    if (filename_limit <= prefix.size() + suffix.size()) {
+        throw std::runtime_error("Control filename cannot fit the timestamp and role");
     }
-    const auto filename = std::format("{}-{}-{}.txt", timestamp(), role, message_title(message, 20));
-    write(control / filename, std::string(message) + (message.ends_with('\n') ? "" : "\n"));
+    const auto title_limit = std::min<std::size_t>(380, filename_limit - prefix.size() - suffix.size());
+    const auto filename = prefix + message_title(message, title_limit) + suffix;
+    if (thought || message.ends_with('\n')) {
+        write(control / filename, message);
+    } else {
+        write(control / filename, std::string(message) + '\n');
+    }
 }
 
 CommandResult Workspace::execute(const std::string& command, std::size_t limit) const {

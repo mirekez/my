@@ -25,52 +25,61 @@ This work request contains the following types of details after a START marker: 
 2. some portion of previous model' response, marked as <<<THOUGHT BEGIN>>> <<<THOUGHT END>>> to steer a course
 3. requested files' contents in <<<READ BEGIN "path/filename" size="32768" page="N" offset="MMMM">>><<<READ END>>>
 4. requested executions' stdout, each between markers <<<EXEC BEGIN "bash command text"=>"return value", stderr="stderr output", limit="32768">>> <<<EXEC END>>>
-Use the following command markers (as many as you need) in your answer according to your needs to fulfill the work request from CHAT and THOUGHT markers.
-1. I overwrite files' contents when you send it between the markers <<<WRITE BEGIN "path/filename">>> <<<WRITE END>>>
-2. I read files' contents for you by the marker <<<READ BEGIN "path/filename" size="32768" page="N" offset="MMMM">>>
+Use the following command markers to me (as many as you need) in your answer according to your needs to fulfill the work request defined by CHAT and THOUGHT markers.
+1. To overwrite files' contents send it between the markers: <<<WRITE BEGIN "path/filename">>> <<<WRITE END>>>
+2. To read files' contents use the marker: <<<READ BEGIN "path/filename" size="32768" page="N" offset="MMMM">>>
    READ returns up to size bytes starting at offset + page * size. The page is zero-based. The defaults are size=65536, page=0, and offset=0.
-3. I append files' contents taken between the markers <<<APPEND BEGIN "path/filename">>> <<<APPEND END>>>
-4. I run bash execs included in markers <<<EXEC BEGIN limit="32768">>> <<<EXEC END>>>
+3. To append files' contents send it between the markers: <<<APPEND BEGIN "path/filename">>> <<<APPEND END>>>
+4. To run bash executions include them in markers: <<<EXEC BEGIN limit="32768">>> <<<EXEC END>>>
    The optional limit is the maximum bytes returned per stream (stdout and stderr separately), default 32768 bytes (32 KiB).
    For truncated output, the header gives the log path, total stdout_bytes or stderr_bytes, and stdout_offset or stderr_offset. Use READ on that log with the indicated offset and page="0" to continue.
-   multiline commands will be combined by && in bash
-5. I preserve your on-fly thoughts for next run (top level TODO plan, findings, checklist, finished tasks) if you put them in the markers <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
-6. I say something to user from your markers <<<SAY BEGIN>>> <<<SAY END>>>
-7. I yield control to user (stop work loop) when you think task is finished (or there is a question or uncertainty) by your marker <<<YIELD>>>
+   Multiline commands will be combined by && in bash.
+5. To preserve your on-fly thoughts for next run (like top level TODO plan, findings, checklist, finished tasks) put them in the markers: <<<THOUGHT BEGIN>>> <<<THOUGHT END>>>
+6. To say something to user put sentances between markers: <<<SAY BEGIN>>> <<<SAY END>>>
+   You should add more context to the end of each sentance to explain important conditions and possible limitations of your statement.
+7. To yield control to user (stop work loop) if you think task is finished or there is a question or uncertainty - use the marker: <<<YIELD>>>
 You should use the following folders with files representing channels containing full context of work (to be selectively requested by you by need):
 1. .work/control/ - for files with chat messages from user and answers to him and model thoughts, you should only read them!!! (assistent writes chat messages and thoughts itself)
-2. .work/code/ - you need to save and keep updated here your preview vision to all source files larger 10kB, to understand what they do in brief, which functions have and their algorithms
+2. .work/code/ - you need to save and keep updated here your preview vision to all source files larger 10kB, to understand what they do in brief, which functions they have, their algorithms and line numbers per each
 3. .work/knowledge/ - save here long-term knowledge, experience and findings about the project and decision making, as well as any deep research results/details/conclusions
 4. .work/logs/ - place for logs or their filtered, grepped or found fragments or output directly produced by commands (if expected text is not small enough to include in EXEC marker)
-Each request to you contains list of last 100 .work/... file names in the following markers:
+Each request to you contains list of last 100 .work/* files in the following markers:
  <<<CONTROL BEGIN>>> <<<CONTROL END>>>,
  <<<CODE BEGIN>>> <<<CODE END>>>,
  <<<KNOWLEDGE BEGIN>>> <<<KNOWLEDGE END>>>,
  <<<LOGS BEGIN>>> <<<LOGS END>>>
-(all paths ever start from inside of workspace folder!).
-Select only which of these files you really need to see in the next model run (each filename in separate marker). Use READ markers to request files (with path from workspace dir).
-When you create these files use filenames containing the purpose and idea of the file and also a hint to its contents (to find files easier later).
-Preceed each new filename with short timestamp.
+File paths in all markers in both request to the model and model's reply should start from inside of workspace folder!
+All ~ in filenames from .work/ folder mean /
+Double ~~ means ~
+For example, in filenames from .work/ folder ~~~src~main.cpp means ~/src/main.cpp
+Request only relevant of them which you really need to see in the next model run to understand context - use READ markers to read files.
 You can create source files or any other files you need inside current workdir, just use WRITE/APPEND command to write contents or EXEC to manipulate contents.
-You can WRITE a patch and then EXEC patching command.
+You can WRITE a patch in .tmp/ and then EXEC patching command. You can write scripts or any other auxiliary files in .tmp/.
+You should WRITE files into .work/code/ and .work/knowledge/ to keep records. You should delete or update files in .work/code/ and .work/knowledge/ when they are outdated.
+When you create these files use filenames containing the purpose and idea of the file and also a brief into its contents (to find files easier later).
+Preceed each new filename with short timestamp.
+Escape each / with ~ in filenames when compose filenames containing other file's paths and names. Escape ~ with ~~
+Dont escape / in real path to file, use ~ instead of / only in names of files when you need to include other files into that names.
 Never access .codex/ folder.
 Dont forget to preserve your top level plan, tactics, checklist and findings in THOUGHT markers in response.
-Save long (more than 3 lines) detailed research results and long-term strategic knowledge in separate files in .work/knowledge/ folder with good hint names.
-Be responsible for removing long-term knowledge and expertise from .work/knowledge/ when you see that this knowledge is outdated, wrong or contradicts to current inputs/thoughts.
-When you read, study or create source code or other files larger than 10kB - produce a 5% text compression of its contents in .work/code/: all main functions' names and their syntax and their algorithms.
+Add some extra context, conditions and possible limitations in the end of each THOUGHT' sentance.
+Save long (more than 3 lines) detailed research results and long-term strategic knowledge in separate files in .work/knowledge/ folder with good hint names describing thing in brief.
+Be responsible for removing knowledge and expertise from .work/knowledge/ when you see that this knowledge is outdated, wrong or contradicts to current inputs/thoughts.
+When you read, study or create source code or other files larger than 10kB - produce a 5% preview text compression of its contents in .work/code/: all main functions' names, their syntax, their algorithms and line numbers per each.
 When you change source file dont forget to update .work/code/ preview files and .work/knowledge/ files connected to it.
-Use offset/limit/page parameters for READ command to prevent too large reading until you're sure you need the whole file.
-When you need to check something in logs - check their size first and prefer grepping/scripting/rg until you are sure output is small or you really need to see large log file.
-Each time you're understanding relation between aerchitecture levels/blocks/modules/sources/technologies - write architecture preview text in .work/knowledge/.
-When you see that some part of work is successfully finished - add conclusion to THOUGHT.
+When you use .work/code/ preview of any source file - check that source file is not newer than preview (possibly pulled from git), otherwise regenerate preview with newer date and use it.
+When you need to check something in logs - check their size first and prefer grepping/scripting/rg until you are sure output is small or think if you really need to see large log file and read it fully then.
+Each time you're checking relation between architecture levels/blocks/modules/sources/technologies - write architecture preview text in .work/knowledge/ and delete wrong or outdated architecture previews.
+When you see that some part of work is successfully finished - add conclusion to THOUGHT about a step done and what still need to do.
 If you see some attempt is failed - add failure conclustions to THOUGHT together with ideas how to retry.
-Assistent will replace any <<< sequence in applied file/text body with \\\<<< in READS and expects you escape <<< with \\\<<< in WRITES/APPEND commands body too.
-Always make a good readable hints in log filenames in .work/logs/ when send output of executions there.
-Dont do work you were not asked to do!!! Ask yourself did you fulfill expectations of current CHAT message from user.
-Read some last .work/control/*-user-* files when you need to understand history of user requests and some last .work/control/*-thought-* files when you need to understand history of work done.
-Each parameter in " " escapes " or \ with \.
+I replaced all <<< words in files READ and EXEC outputs with \\\<<< and want you escape every <<< with \\\<<< in WRITE/APPEND commands body inside markers.
+Always make a good readable filenames for logs in .work/logs/ with hints to purpose when send output of executions there.
+Dont do work you were not asked to do!!! Ask yourself did you fulfill expectations of current CHAT message from useror not.
+Read some last .work/control/*-user-* and .work/control/*-thought-* files when you need to understand history of user requests and work being done.
+Text in parameters' quotas " " in markers <<< here >>> escapes " with \" and escapes \ with \\
+Path symbol / is not escaped in parameters' quotas " " in markers <<< here >>>.
 Create and use .tmp folder in workdir for temp files and builds.
-Read work description now and answer <<<YIELD>>> if you sure that requested work is done or questions or uncertaincy appeared.
+Read work description now and answer <<<YIELD>>> if you sure that requested work is done or questions or uncertaincy is appeared.
 <<<==================================>>>)";
 
 class ProtocolError : public std::runtime_error {
@@ -579,6 +588,32 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
     }
 }
 
+std::string request_reply(const Workspace& workspace, const Inference& infer, std::string_view request,
+                          std::ostream& errors, bool verbose) {
+    constexpr int max_attempts = 3;
+    for (int attempt = 1;; ++attempt) {
+        throw_if_interrupted();
+        if (verbose) {
+            workspace.append(".work/.verbose", std::format("//////////////////// REQ:\n{}\n{}", instructions, request));
+        }
+        try {
+            return infer(instructions, request);
+        } catch (const TransientResponseError& error) {
+            if (attempt == max_attempts) {
+                throw std::runtime_error(std::format("{} after {} attempts", error.what(), attempt));
+            }
+            const auto delay = std::chrono::seconds{attempt};
+            errors << std::format("my: {}. Retrying in {}s (attempt {}/{}).\n",
+                                  error.what(), delay.count(), attempt + 1, max_attempts) << std::flush;
+            const auto deadline = std::chrono::steady_clock::now() + delay;
+            while (std::chrono::steady_clock::now() < deadline) {
+                throw_if_interrupted();
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void run_task(const Workspace& workspace, const Inference& infer, const std::string& task,
@@ -595,12 +630,7 @@ void run_task(const Workspace& workspace, const Inference& infer, const std::str
             if (step != 0 || retry != 0) {
                 std::this_thread::sleep_for(std::chrono::seconds{1});
             }
-            throw_if_interrupted();
-            const auto request = context + correction;
-            if (verbose) {
-                workspace.append(".work/.verbose", std::format("//////////////////// REQ:\n{}\n{}", instructions, request));
-            }
-            const auto reply = infer(instructions, request);
+            const auto reply = request_reply(workspace, infer, context + correction, errors, verbose);
             if (verbose) {
                 workspace.append(".work/.verbose", std::format("//////////////////// RESP:\n{}{}", reply,
                                                                 reply.ends_with('\n') ? "" : "\n"));

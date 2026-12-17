@@ -33,6 +33,8 @@ Ctrl+C cancels the active command or clears the current prompt. The chat returns
 
 Within a task, `my` pauses for one second before each automatic follow-up request, including format retries.
 
+If an HTTP/2 stream breaks or a temporary network or server error interrupts a model request, `my` retries the same request after one second and again after two seconds. Each attempt uses a fresh connection. Only a completed reply can trigger actions. Ctrl+C cancels the retry wait.
+
 The terminal shows each `THOUGHT` block as a `*` bullet and displays `SAY` as plain message text. File actions and `EXEC` appear as one-line `-` bullets followed by a blank line. `YIELD` returns to the prompt silently.
 
 Use `--verbose` to append the full prompt and each model reply to `.work/.verbose` in the selected workspace. The log uses `//////////////////// REQ:` and `//////////////////// RESP:` on separate lines, including for requests retried after a format error.
@@ -73,7 +75,9 @@ Command results open with a marker such as `<<<EXEC BEGIN "exit 7"=>"7", stderr=
 
 When output exceeds the limit, the model receives the first bytes and the header includes the full command log path in `log`. For each truncated stream, `stdout_bytes` or `stderr_bytes` gives its total size. Pass `stdout_offset` or `stderr_offset` as the byte offset in a `READ` of that log with `page="0"` to resume at the first omitted byte.
 
-Each user message and `SAY` block gets its own file in `.work/control`, with a UTC timestamp and up to its first 20 words in the filename. Each `THOUGHT` block is saved in full there as `<UTC-timestamp>-thought_<first-10-words>_<PID>.txt`. Control filenames replace path separators with underscores. Read the saved message to recover the original paths.
+Each user message, `SAY` block and `THOUGHT` block gets its own file in `.work/control`, with a UTC timestamp and up to its first 40 words in the filename. Thought filenames follow the pattern `<UTC-timestamp>-thought_<first 40 words>_<PID>.txt`. Each preview uses up to 380 bytes or as much as the filesystem allows after the timestamp, role and suffix.
+
+Previews preserve spaces between words, including repeated spaces. A slash `/` becomes `~` and a literal `~` becomes `~~`. For portability, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` and ASCII control characters such as tabs and newlines become `-`. These substitutions apply only to filenames. Quote paths containing spaces when using them in shell commands.
 
 Bash runs from the workspace with the environment and filesystem permissions inherited from `my`, including the active Conda toolchain. Commands can access paths outside the workspace such as `/tmp`. Each `EXEC` waits for the foreground Bash command to exit.
 
