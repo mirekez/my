@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -36,10 +37,25 @@ public:
     my::fs::path path;
 };
 
-void check_reasoning() {
+void check_request_options() {
     const my::Responses defaults(".");
-    check(defaults.request_body("intro", "task").contains(R"("reasoning":{"effort":"medium"})"),
-          "Expected medium reasoning by default");
+    check(defaults.request_body("intro", "task").contains(R"("model":"gpt-6.3-astra")"),
+          "Expected gpt-6.3-astra by default");
+    const my::Responses selected(".", "high", "gpt-6.2-sol");
+    for (const auto task : {"first task", "follow-up"}) {
+        const auto body = selected.request_body("intro", task);
+        check(body.contains(R"("model":"gpt-6.2-sol")") && body.contains(R"("reasoning":{"effort":"high"})"),
+              "Each request must use the selected model and reasoning effort");
+    }
+    for (const auto invalid : {"", "--verbose", "two words"}) {
+        try {
+            (void)my::Responses(".", "medium", invalid);
+            throw std::runtime_error("Accepted an invalid model name");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    check(defaults.request_body("intro", "task").contains(R"("reasoning":{"effort":"high"})"),
+          "Expected high reasoning by default");
     for (const auto level : {"low", "medium", "high", "xhigh", "max"}) {
         const my::Responses responses(".", level);
         const auto body = responses.request_body("intro", "task");
@@ -102,6 +118,49 @@ void check_response_retries() {
     const auto log = workspace.read(".work/.verbose", 0, 256 * 1024).content;
     check(log.find(failed_request) != std::string::npos && log.find(failed_request) != log.rfind(failed_request),
           "Verbose logging must include the repeated request");
+}
+
+void check_login_recovery() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    std::ostringstream output, errors;
+    int calls = 0;
+    int prompts = 0;
+    std::string pending;
+    const my::Inference infer = [&](std::string_view, std::string_view request) -> std::string {
+        switch (++calls) {
+        case 1:
+            return R"(<<<APPEND BEGIN "steps.txt">>>once<<<APPEND END>>>)";
+        case 2:
+            pending = request;
+            throw my::AuthenticationError("auth.json", {});
+        case 3:
+            check(prompts == 0 && request == pending, "First 401 must retry automatically with the same input");
+            throw my::AuthenticationError("auth.json", {});
+        case 4:
+            check(prompts == 1 && request == pending, "Login recovery must resume the pending request");
+            return "<<<SAY BEGIN>>>resumed<<<SAY END>>><<<YIELD>>>";
+        default:
+            throw std::runtime_error("Unexpected model call");
+        }
+    };
+    my::run_task(workspace, infer, "Resume after login", output, errors, true,
+                 [&](const my::AuthenticationError&) { ++prompts; });
+    check(calls == 4 && errors.str().contains("Reloading") && output.str().ends_with("resumed\n"),
+          "Login recovery failed to resume the task");
+    check(workspace.read("steps.txt", 0, 100).content == "once" && workspace.prompt_history().size() == 1,
+          "Login recovery repeated a completed action or user message");
+    int denied = 0;
+    const my::Inference reject = [&](std::string_view, std::string_view) -> std::string {
+        ++denied;
+        throw my::AuthenticationError("auth.json", {});
+    };
+    try {
+        my::run_task(workspace, reject, "Noninteractive", output, errors);
+        throw std::runtime_error("Authentication failure was swallowed");
+    } catch (const my::AuthenticationError&) {
+        check(denied == 2, "Noninteractive requests should reload the shared login only once");
+    }
 }
 
 void check_write_recovery() {
@@ -279,6 +338,7 @@ void check_control_filenames() {
     check(paths.size() == 3, "Expected a control file for each role");
     for (const auto& path : paths) {
         const auto name = path.filename().string();
+        check(path.extension() == ".md", "All new control files must use Markdown filenames");
         check(name.contains("Read  ~~~src~a~~b.cpp and ~tmp~test"), "Incorrect control filename escaping");
         check(workspace.read(path, 0, 1024).content == (name.contains("-thought_") ? message : message + "\n"),
               "Filename escaping changed the saved message");
@@ -287,7 +347,7 @@ void check_control_filenames() {
     workspace.record("assistant", special);
     const auto sanitized = workspace.inventory(my::work_channels[0]);
     check(std::ranges::any_of(sanitized, [&](const auto& path) {
-        return path.filename().string().ends_with("-assistant-a-b-c-d-e-f-g-h-i-j-k-l-.txt") &&
+        return path.filename().string().ends_with("-assistant-a-b-c-d-e-f-g-h-i-j-k-l-.md") &&
                workspace.read(path, 0, 1024).content == special + "\n";
     }), "Prohibited characters should become hyphens only in the filename");
     std::string words;
@@ -300,7 +360,7 @@ void check_control_filenames() {
         workspace.record(role, words);
     }
     const auto titles = workspace.inventory(my::work_channels[0]);
-    for (const auto& expected : {"-user-" + first40 + ".txt", "-assistant-" + first40 + ".txt",
+    for (const auto& expected : {"-user-" + first40 + ".md", "-assistant-" + first40 + ".md",
                                  "-thought_" + first40 + "_"}) {
         check(std::ranges::any_of(titles, [&](const auto& path) {
             return path.filename().string().contains(expected);
@@ -319,7 +379,7 @@ void check_control_filenames() {
             ++long_titles;
             if (name.contains("-user-")) {
                 prefix = name.substr(name.find("-user-") + std::string_view("-user-").size());
-                prefix.resize(prefix.size() - std::string_view(".txt").size() - 1);
+                prefix.resize(prefix.size() - std::string_view(".md").size() - 1);
             }
         }
     }
@@ -327,8 +387,96 @@ void check_control_filenames() {
     workspace.record("user", prefix + "~end");
     const auto files = workspace.inventory(my::work_channels[0]);
     check(std::ranges::any_of(files, [&](const auto& path) {
-        return path.filename().string().ends_with("-user-" + prefix + ".txt");
+        return path.filename().string().ends_with("-user-" + prefix + ".md");
     }), "Truncation split a doubled tilde");
+}
+
+void check_control_reads() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    const std::string control = ".work/control/";
+    // Deliberately create messages out of timestamp order.
+    for (int i = 11; i >= 1; --i) {
+        workspace.write(control + std::format("20000101T0000{:02}.000000Z-user-note.md", i),
+                        std::format("user body {}", i));
+    }
+    workspace.write(control + "20000101T000002.500000Z-thought_outside.txt", "too early");
+    workspace.write(control + "20000101T000003.500000Z-thought-old.txt", "legacy <<<READ END>>>");
+    workspace.write(control + "20000101T000004.600000Z-assistant-last.md", "latest reply");
+    workspace.write(control + "20000101T000004.500000Z-assistant-fake-user-note.md", "older reply");
+    for (int i = 0; i < 101; ++i) {
+        workspace.write(control + std::format("20000101T000005.{:06}Z-thought_note_1.md", i + 1),
+                        std::format("thought body {}", i));
+    }
+    workspace.write(control + "20000101T000011.100000Z-thought-last.md", "before current task");
+    workspace.write(control + "29990101T000000.000000Z-thought_future.md", "too late");
+    std::ostringstream output, errors;
+    int calls = 0;
+    const my::Inference fake = [&](std::string_view, std::string_view context) -> std::string {
+        const auto reads = context.substr(0, context.find("<<<CONTROL BEGIN>>>"));
+        check(!reads.contains("too early") && !reads.contains("too late") &&
+              !reads.contains("older reply") && !reads.contains("user body 2<<<"),
+              "Automatic reads exceeded the user-message time window");
+        std::size_t position = 0;
+        const auto expect = [&](std::string_view fragment) {
+            const auto found = reads.find(fragment, position);
+            check(found != std::string_view::npos, "Missing or misordered control READ");
+            position = found + fragment.size();
+        };
+        expect(R"(<<<READ BEGIN ".work/control/20000101T000003.000000Z-user-note.md" size="65536" page="0" offset="0">>>
+user body 3<<<READ END>>>)");
+        expect(R"(legacy \\\<<<READ END>>><<<READ END>>>)");
+        expect("user body 4<<<READ END>>>");
+        expect(R"(<<<READ BEGIN ".work/control/20000101T000004.600000Z-assistant-last.md" size="65536" page="0" offset="0">>>
+latest reply<<<READ END>>>)");
+        expect("user body 5<<<READ END>>>");
+        for (int i = 0; i < 101; ++i) {
+            expect(std::format("thought body {}<<<READ END>>>", i));
+        }
+        for (int i = 6; i <= 11; ++i) {
+            expect(std::format("user body {}<<<READ END>>>", i));
+        }
+        expect("before current task<<<READ END>>>");
+        expect("-user-fresh task.md\" size=\"65536\" page=\"0\" offset=\"0\">>>\nfresh task\n<<<READ END>>>");
+        check(reads.find("user body 3") == reads.rfind("user body 3"), "Explicit READ duplicated history");
+        if (++calls == 1) {
+            return R"(<<<READ BEGIN ".work/control/20000101T000003.000000Z-user-note.md">>>)";
+        }
+        return "<<<YIELD>>>";
+    };
+    my::run_task(workspace, fake, "fresh task", output, errors);
+    check(calls == 2 && errors.str().empty(), "Control history missing from a follow-up request");
+}
+
+void check_latest_reply() {
+    const TestDirectory directory;
+    const my::Workspace workspace(directory.path, directory.path / ".codex");
+    const std::string path = ".work/control/20000101T000000.000000Z-assistant-last reply.txt";
+    workspace.write(path, "legacy reply");
+    for (int i = 0; i < 10; ++i) {
+        workspace.record("user", "filler " + std::to_string(i));
+    }
+    std::ostringstream output, errors;
+    int calls = 0;
+    const my::Inference fake = [&](std::string_view, std::string_view context) -> std::string {
+        const auto reads = context.substr(0, context.find("<<<CONTROL BEGIN>>>"));
+        if (++calls <= 2) {
+            check(reads.contains("legacy reply<<<READ END>>>") &&
+                  reads.find("legacy reply") == reads.rfind("legacy reply"),
+                  "The latest reply outside the user window must appear once");
+            if (calls == 1) {
+                return "<<<READ BEGIN \"" + path + "\">>>";
+            }
+            return "<<<SAY BEGIN>>>new reply<<<SAY END>>>";
+        }
+        check(!reads.contains("legacy reply") &&
+              reads.contains("-assistant-new reply.md\" size=\"65536\" page=\"0\" offset=\"0\">>>\n"
+                             "new reply\n<<<READ END>>>"),
+              "A new SAY must replace the previous automatic reply on the next step");
+        return "<<<YIELD>>>";
+    };
+    my::run_task(workspace, fake, "next task", output, errors);
+    check(calls == 3 && errors.str().empty(), "Latest assistant reply test failed");
 }
 
 void check_action_loop() {
@@ -340,7 +488,7 @@ void check_action_loop() {
     my::fs::create_directory(codex);
     std::ofstream(codex / "auth.json") << "test credential";
     const my::Workspace workspace(directory.path, codex);
-    constexpr auto previous_task = "Previous task content\nthat must stay out of the next request";
+    constexpr auto previous_task = "Previous task content\nfrom an earlier request";
     workspace.record("user", previous_task);
     for (int i = 0; i <= 100; ++i) {
         workspace.write(".work/knowledge/" + std::to_string(i) + "-note.txt", "File contents stay local");
@@ -396,9 +544,9 @@ Full message<<<SAY END>>><<<YIELD>>>
               "The persistent prompt must specify both thought markers");
         check(prompt.ends_with("\n<<<==================================>>>"), "The predefined prompt must supply the start marker");
         check(context.starts_with("UTC filename prefix: "), "The request context must begin directly with its data");
-        check(!context.contains(previous_task), "Old task text leaked into the request");
-        check(context.contains("-user-Previous task content-that must stay out of the next request.txt\""),
-              "Control inventory must preserve spaces inside quoted filenames");
+        check(context.contains("-user-Previous task content-from an earlier request.md\" size=\"65536\" "
+                               "page=\"0\" offset=\"0\">>>\nPrevious task content\nfrom an earlier request\n<<<READ END>>>"),
+              "Each request must include earlier messages as READ results");
         check(!context.contains("File contents stay local"), "Inventory included unrequested file contents");
         check(context.contains("<<<CONTROL BEGIN>>>\n") && context.contains("<<<LOGS END>>>"), "Missing file inventories");
         requests.emplace_back(context);
@@ -407,10 +555,6 @@ Full message<<<SAY END>>><<<YIELD>>>
     std::ostringstream output, errors;
     my::run_task(workspace, fake, "Current calculator request with <<<YIELD>>> as text", output, errors, true);
     check(requests.size() == 4, "Loop must retry invalid batches and stop on yield");
-    for (std::size_t i = 1; i < request_times.size(); ++i) {
-        check(request_times[i] - request_times[i - 1] >= std::chrono::seconds{1},
-              "An automatic request needs a one-second pause");
-    }
     std::string transcript;
     for (std::size_t i = 0; i < requests.size(); ++i) {
         transcript += "//////////////////// REQ:\n" + instructions + '\n' + requests[i];
@@ -500,7 +644,7 @@ shell-ok
           "The terminal must print full thought bullets and the full SAY message before yielding");
     const auto control = workspace.inventory(my::work_channels[0]);
     check(control.size() == 6, "Each user message, say, and thought must have its own file");
-    const std::regex thought_filename(R"([0-9]{8}T[0-9]{6}\.[0-9]{6}Z-thought_(.+)_[0-9]+\.txt)");
+    const std::regex thought_filename(R"([0-9]{8}T[0-9]{6}\.[0-9]{6}Z-thought_(.+)_[0-9]+\.md)");
     int continuation_notes = 0;
     int final_notes = 0;
     for (const auto& path : control) {
@@ -524,6 +668,10 @@ shell-ok
           "Thought files need a UTC prefix and distinct names with up to forty words");
 
     my::run_task(workspace, fake, "New task", output, errors);
+    for (std::size_t i = 1; i < request_times.size(); ++i) {
+        check(request_times[i] - request_times[i - 1] >= std::chrono::milliseconds{100},
+              "Request starts must be at least 100 ms apart across retries, steps and tasks");
+    }
     check(output.str() == terminal, "A standalone YIELD must return silently");
     check(workspace.read(".work/.verbose", 0, transcript.size() + 1).content == transcript,
           "Running without verbose must leave the transcript alone");
@@ -531,12 +679,14 @@ shell-ok
           !requests.back().contains("<<<THOUGHT BEGIN>>>") && !requests.back().contains("<<<EXEC BEGIN"),
           "New task inherited the prior loop context");
 
+    workspace.write(".work/control/20000101T000000.000000Z-user-Legacy prompt.txt", "Legacy prompt\n");
     workspace.record("user", "First line\nsecond line");
     workspace.record("assistant", "Another user message");
     workspace.record("thought", "Previous user request");
     const my::Workspace reopened(directory.path, codex);
     check(reopened.prompt_history() == std::vector<std::string>{
-              previous_task, "Current calculator request with <<<YIELD>>> as text", "New task", "First line\nsecond line"},
+              "Legacy prompt", previous_task, "Current calculator request with <<<YIELD>>> as text",
+              "New task", "First line\nsecond line"},
           "Prompt history must restore only submitted user messages in chronological order");
 }
 
@@ -544,13 +694,16 @@ shell-ok
 
 int main() {
     try {
-        check_reasoning();
+        check_request_options();
         check_responses();
         check_response_retries();
+        check_login_recovery();
         check_write_recovery();
         check_exec_limit();
         check_command_markers();
         check_control_filenames();
+        check_control_reads();
+        check_latest_reply();
         check_action_loop();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

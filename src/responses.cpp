@@ -240,8 +240,11 @@ std::string response_text(std::string_view payload) {
     throw TransientResponseError("The model returned no completed text to parse");
 }
 
-Responses::Responses(fs::path codex_home, std::string_view effort)
-    : codex_home_(std::move(codex_home)), effort_(effort) {
+Responses::Responses(fs::path codex_home, std::string_view effort, std::string_view model)
+    : codex_home_(std::move(codex_home)), effort_(effort), model_(model) {
+    if (model.empty() || model.starts_with('-') || model.find_first_of(" \t\r\n\f\v") != std::string_view::npos) {
+        throw std::invalid_argument("--model expects a model name, for example " + std::string(default_model));
+    }
     if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max") {
         throw std::invalid_argument("--reasoning expects low, medium, high, xhigh or max");
     }
@@ -249,7 +252,7 @@ Responses::Responses(fs::path codex_home, std::string_view effort)
 
 std::string Responses::request_body(std::string_view instructions, std::string_view context) const {
     const Json request{
-        {"model", model}, {"instructions", instructions}, {"stream", true}, {"store", false},
+        {"model", model_}, {"instructions", instructions}, {"stream", true}, {"store", false},
         {"reasoning", {{"effort", effort_}}},
         {"input", Json::array({Json{{"role", "user"}, {"content", context}}})},
         {"tools", Json::array()}, {"tool_choice", "auto"}, {"parallel_tool_calls", true},
@@ -259,6 +262,10 @@ std::string Responses::request_body(std::string_view instructions, std::string_v
 
 std::string Responses::operator()(std::string_view instructions, std::string_view context) const {
     static const CurlRuntime runtime;
+    // A shared login can change while the request is in flight.
+    const auto auth_path = codex_home_ / "auth.json";
+    std::error_code ec;
+    const auto auth_modified = fs::last_write_time(auth_path, ec);
     const auto credentials = load_credentials(codex_home_);
     const auto body = request_body(instructions, context);
     Headers headers;
@@ -309,7 +316,10 @@ std::string Responses::operator()(std::string_view instructions, std::string_vie
             throw TransientResponseError(error);
         }
         if (status == 401) {
-            error += " (refresh the saved login using Codex)";
+            if (credentials.url == api_url) {
+                throw std::runtime_error(error + ". Check the API key in " + auth_path.string());
+            }
+            throw AuthenticationError(auth_path, auth_modified);
         }
         throw std::runtime_error(error);
     }

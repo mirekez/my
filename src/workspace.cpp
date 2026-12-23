@@ -261,21 +261,80 @@ std::vector<fs::path> Workspace::inventory(const Channel& channel) const {
     return result;
 }
 
-std::vector<std::string> Workspace::prompt_history() const {
+namespace {
+
+enum class ControlRole { user, thought, assistant };
+
+struct ControlEntry {
+    fs::path path;
+    ControlRole role;
+};
+
+std::vector<ControlEntry> control_entries(const fs::path& root, bool users_only) {
     const fs::path control = ".work/control";
-    std::vector<fs::path> paths;
-    for (const auto& file : fs::directory_iterator(root_ / control)) {
+    std::vector<ControlEntry> entries;
+    for (const auto& file : fs::directory_iterator(root / control)) {
         const auto name = file.path().filename().string();
-        // Only the role immediately after the timestamp identifies a user message.
-        const auto role = name.find('-');
-        if (role != std::string::npos && std::string_view(name).substr(role).starts_with("-user-") &&
-            name.ends_with(".txt") && fs::is_regular_file(file.symlink_status())) {
-            paths.push_back(control / name);
+        // The preview itself may contain role names. Only inspect the role after the timestamp.
+        const auto dash = name.find('-');
+        if (dash == std::string::npos || !(name.ends_with(".md") || name.ends_with(".txt"))) {
+            continue;
+        }
+        const auto role = std::string_view(name).substr(dash);
+        ControlRole kind;
+        if (role.starts_with("-user-")) {
+            kind = ControlRole::user;
+        } else if (!users_only && role.starts_with("-assistant-")) {
+            kind = ControlRole::assistant;
+        } else if (!users_only && (role.starts_with("-thought_") || role.starts_with("-thought-"))) {
+            kind = ControlRole::thought;
+        } else {
+            continue;
+        }
+        if (fs::is_regular_file(file.symlink_status())) {
+            entries.push_back({control / name, kind});
         }
     }
-    std::ranges::sort(paths);
+    std::ranges::sort(entries, {}, &ControlEntry::path);
+    return entries;
+}
+
+}  // namespace
+
+std::vector<fs::path> Workspace::recent_control_files() const {
+    const auto entries = control_entries(root_, /*users_only=*/false);
+    const auto latest_reply = std::ranges::find_last(entries, ControlRole::assistant, &ControlEntry::role).begin();
+    std::size_t first = entries.size();
+    std::size_t end = entries.size();
+    int users = 0;
+    for (auto i = entries.size(); i > 0; --i) {
+        if (entries[i - 1].role == ControlRole::user) {
+            if (users == 0) {
+                end = i;
+            }
+            first = i - 1;
+            if (++users == 10) {
+                break;
+            }
+        }
+    }
+    std::vector<fs::path> result;
+    result.reserve(end - first + 1);
+    for (auto i = first; i < end; ++i) {
+        if (entries[i].role != ControlRole::assistant) {
+            result.push_back(entries[i].path);
+        }
+    }
+    if (latest_reply != entries.end()) {
+        result.insert(std::ranges::lower_bound(result, latest_reply->path), latest_reply->path);
+    }
+    return result;
+}
+
+std::vector<std::string> Workspace::prompt_history() const {
     std::vector<std::string> prompts;
-    for (const auto& path : paths) {
+    for (const auto& entry : control_entries(root_, /*users_only=*/true)) {
+        const auto& path = entry.path;
         try {
             auto prompt = read(path, 0, fs::file_size(root_ / path)).content;
             if (prompt.ends_with('\n')) {
@@ -363,7 +422,7 @@ void Workspace::record(std::string_view role, std::string_view message) const {
     const fs::path control = ".work/control";
     const bool thought = role == "thought";
     const auto prefix = std::format("{}-{}{}", timestamp(), role, thought ? '_' : '-');
-    const auto suffix = thought ? std::format("_{}.txt", ::getpid()) : ".txt";
+    const auto suffix = thought ? std::format("_{}.md", ::getpid()) : ".md";
     const auto name_max = ::pathconf((root_ / control).c_str(), _PC_NAME_MAX);
     const std::size_t filename_limit = name_max > 0 ? static_cast<std::size_t>(name_max) : 255;
     if (filename_limit <= prefix.size() + suffix.size()) {

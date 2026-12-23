@@ -191,20 +191,50 @@ std::optional<std::string> read_prompt(bool terminal) {
     return std::nullopt;
 }
 
+void wait_for_login(const my::AuthenticationError& error) {
+    std::cerr << "my: " << error.what() << "\nTask paused. Retrying when Codex updates the shared login. "
+                 "Press Enter to retry now or Ctrl+C to cancel.\n" << std::flush;
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    for (;;) {
+        my::throw_if_interrupted();
+        std::error_code ec;
+        const auto current = my::fs::last_write_time(error.auth_path, ec);
+        if (!ec && current != error.auth_modified) {
+            return;
+        }
+        const auto ready = ::poll(&input, 1, 250);
+        my::throw_if_interrupted();
+        if (ready < 0 && errno != EINTR) {
+            throw std::system_error(errno, std::generic_category(), "Wait for login");
+        }
+        if (ready > 0) {
+            std::string line;
+            if (std::getline(std::cin, line) && line.empty()) {
+                return;
+            }
+            my::throw_if_interrupted();
+            throw std::runtime_error("Task cancelled");
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     try {
         const auto launch_directory = my::fs::current_path();
         auto workspace_path = launch_directory;
+        auto model = my::default_model;
         auto reasoning = my::default_reasoning;
         std::optional<std::string> task;
         bool verbose = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view option(argv[i]);
             if (option == "--help") {
-                std::cout << "Usage: my [--workspace DIRECTORY] [--once TASK] [--reasoning LEVEL] [--verbose]\n"
-                             "--reasoning sets model effort to low, medium (default), high, xhigh or max.\n"
+                std::cout << "Usage: my [--workspace DIRECTORY] [--once TASK] [--model NAME] [--reasoning LEVEL] [--verbose]\n"
+                          << "--model selects the model for this session (default " << my::default_model << ").\n"
+                          << "--reasoning sets model effort to low, medium, high, xhigh or max (default "
+                          << my::default_reasoning << ").\n"
                              "--verbose appends model requests and replies to .work/.verbose in the workspace.\n"
                              "Credentials are loaded from the nearest .codex/auth.json in the current directory or its parents.\n"
                              "In chat, Enter inserts a newline. Shift+Enter or Alt+Enter submits the prompt.\n"
@@ -217,6 +247,8 @@ int main(int argc, char* argv[]) {
                 workspace_path = argv[++i];
             } else if (option == "--once" && i + 1 < argc) {
                 task = argv[++i];
+            } else if (option == "--model") {
+                model = i + 1 < argc ? argv[++i] : "";
             } else if (option == "--reasoning") {
                 reasoning = i + 1 < argc ? argv[++i] : "";
             } else if (option == "--verbose") {
@@ -230,7 +262,7 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("Task must contain text");
         }
         const auto codex_home = codex_home_for(launch_directory);
-        const my::Responses infer(codex_home, reasoning);
+        const my::Responses infer(codex_home, reasoning, model);
         const my::Workspace workspace(workspace_path, codex_home);
         enable_workspace_ssh(workspace_path, argc, argv);
         my::install_interrupt_handler();
@@ -240,8 +272,10 @@ int main(int argc, char* argv[]) {
         }
 
         const bool terminal = ::isatty(STDIN_FILENO);
+        my::LoginRecovery recover_login;
         if (terminal) {
             configure_prompt(workspace);
+            recover_login = wait_for_login;
         }
         for (;;) {
             try {
@@ -255,7 +289,7 @@ int main(int argc, char* argv[]) {
                     if (terminal) {
                         add_history(input->c_str());
                     }
-                    my::run_task(workspace, infer, *input, std::cout, std::cerr, verbose);
+                    my::run_task(workspace, infer, *input, std::cout, std::cerr, verbose, recover_login);
                 }
             } catch (const my::Interrupted&) {
                 if (my::take_interrupt() == my::Interrupt::exit) {

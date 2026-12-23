@@ -50,6 +50,7 @@ public:
     Workspace(const fs::path& root, const fs::path& codex_home);
 
     [[nodiscard]] std::vector<fs::path> inventory(const Channel& channel) const;
+    [[nodiscard]] std::vector<fs::path> recent_control_files() const;
     [[nodiscard]] std::vector<std::string> prompt_history() const;
     [[nodiscard]] FilePage read(const fs::path& path, std::size_t offset, std::size_t limit) const;
     void write(const fs::path& path, std::string_view content) const;
@@ -61,11 +62,19 @@ private:
     fs::path root_;
 };
 
-inline constexpr std::string_view model = "gpt-6.2-sol";
-inline constexpr std::string_view default_reasoning = "medium";
+inline constexpr std::string_view default_model = "gpt-6.3-astra";
+inline constexpr std::string_view default_reasoning = "high";
 
 class TransientResponseError : public std::runtime_error {
     using std::runtime_error::runtime_error;
+};
+
+struct AuthenticationError : std::runtime_error {
+    AuthenticationError(const fs::path& path, fs::file_time_type modified)
+        : std::runtime_error("Responses endpoint returned HTTP 401 using " + path.string()),
+          auth_path(path), auth_modified(modified) {}
+    fs::path auth_path;
+    fs::file_time_type auth_modified;
 };
 
 [[nodiscard]] std::string timestamp();
@@ -73,7 +82,8 @@ class TransientResponseError : public std::runtime_error {
 
 class Responses {
 public:
-    explicit Responses(fs::path codex_home, std::string_view effort = default_reasoning);
+    explicit Responses(fs::path codex_home, std::string_view effort = default_reasoning,
+                       std::string_view model = default_model);
 
     [[nodiscard]] std::string request_body(std::string_view instructions, std::string_view context) const;
     [[nodiscard]] std::string operator()(std::string_view instructions, std::string_view context) const;
@@ -81,11 +91,14 @@ public:
 private:
     fs::path codex_home_;
     std::string effort_;
+    std::string model_;
 };
 
 using Inference = std::function<std::string(std::string_view, std::string_view)>;
+using LoginRecovery = std::function<void(const AuthenticationError&)>;
 
 void run_task(const Workspace& workspace, const Inference& infer, const std::string& task,
-              std::ostream& output, std::ostream& errors, bool verbose = false);
+              std::ostream& output, std::ostream& errors, bool verbose = false,
+              const LoginRecovery& recover_login = {});
 
 }  // namespace my

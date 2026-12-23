@@ -6,7 +6,9 @@
 #include <chrono>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <ostream>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -61,23 +63,25 @@ Preceed each new filename with short timestamp.
 Escape each / with ~ in filenames when compose filenames containing other file's paths and names. Escape ~ with ~~
 Dont escape / in real path to file, use ~ instead of / only in names of files when you need to include other files into that names.
 Never access .codex/ folder.
-Dont forget to preserve your top level plan, tactics, checklist and findings in THOUGHT markers in response.
-Add some extra context, conditions and possible limitations in the end of each THOUGHT' sentance.
 Save long (more than 3 lines) detailed research results and long-term strategic knowledge in separate files in .work/knowledge/ folder with good hint names describing thing in brief.
-Be responsible for removing knowledge and expertise from .work/knowledge/ when you see that this knowledge is outdated, wrong or contradicts to current inputs/thoughts.
+Be responsible for deleting knowledge from .work/knowledge/ when you see that it is outdated, wrong or contradicts current inputs/thoughts.
 When you read, study or create source code or other files larger than 10kB - produce a 5% preview text compression of its contents in .work/code/: all main functions' names, their syntax, their algorithms and line numbers per each.
-When you change source file dont forget to update .work/code/ preview files and .work/knowledge/ files connected to it.
-When you use .work/code/ preview of any source file - check that source file is not newer than preview (possibly pulled from git), otherwise regenerate preview with newer date and use it.
+When you change source file dont forget to update .work/code/ preview files and .work/knowledge/ files connected to it and listed in this request.
+When you use .work/code/ preview of any source file - check that source file is not newer than preview, otherwise regenerate preview with newer date and use it.
 When you need to check something in logs - check their size first and prefer grepping/scripting/rg until you are sure output is small or think if you really need to see large log file and read it fully then.
-Each time you're checking relation between architecture levels/blocks/modules/sources/technologies - write architecture preview text in .work/knowledge/ and delete wrong or outdated architecture previews.
-When you see that some part of work is successfully finished - add conclusion to THOUGHT about a step done and what still need to do.
-If you see some attempt is failed - add failure conclustions to THOUGHT together with ideas how to retry.
-I replaced all <<< words in files READ and EXEC outputs with \\\<<< and want you escape every <<< with \\\<<< in WRITE/APPEND commands body inside markers.
-Always make a good readable filenames for logs in .work/logs/ with hints to purpose when send output of executions there.
-Dont do work you were not asked to do!!! Ask yourself did you fulfill expectations of current CHAT message from useror not.
-Read some last .work/control/*-user-* and .work/control/*-thought-* files when you need to understand history of user requests and work being done.
-Text in parameters' quotas " " in markers <<< here >>> escapes " with \" and escapes \ with \\
-Path symbol / is not escaped in parameters' quotas " " in markers <<< here >>>.
+Each time you're checking relation between architecture levels/blocks/modules/sources/technologies - write architecture preview text in .work/knowledge/.
+Dont forget to preserve your top level plan, tactics, checklist and findings in THOUGHT markers in each response.
+Add some extra context, conditions and possible limitations in the end of each THOUGHT' sentance.
+Since your work is iterative and happens through your answers to requests - in each answer you must add a THOUGHT marker with file names which accept your last work result and how next call should forward progress them until finish.
+Especially when you collect or compose sketches or outline you should always keep me posted about your preliminary work filenames in THOUGHT markers and how are you going to use them in next iteration.
+You must add note in THOUGHT marker about successfully finished part of work, add conclusion to THOUGHT about a step done and what still need to do.
+If you see some attempt is failed - add failure conclustions to THOUGHT together with rules how to retry or mitigate on next step.
+I replaced/escaped all <<< words in READ and EXEC output contents with \\\<<< and want you escape every <<< with \\\<<< in WRITE/APPEND commands body inside WRITE/APPEND markers you write to me.
+Try using good readable filenames for logs in .work/logs/ with hints to purpose of the execution and grepping.
+Dont do work you were not asked to do!!! Ask yourself did you fulfill expectations of current CHAT message from user or not.
+Read more focused .work/control/*-user* and .work/control/*-thought* files when you need more context or unsure after what you have.
+Text in marker's parameters' quotas " " escapes " with \" and escapes \ with \\ (but not in body between markers BEGIN/END), do same in quoted parameters.
+Path symbol / is not escaped in parameters' quotas " " in markers parameters or bodies.
 Create and use .tmp folder in workdir for temp files and builds.
 Read work description now and answer <<<YIELD>>> if you sure that requested work is done or questions or uncertaincy is appeared.
 <<<==================================>>>)";
@@ -476,9 +480,23 @@ void append_read_result(std::string& results, const Action& action, std::string_
     append_block(results, "READ", body, action.argument, options);
 }
 
+void append_file_read(std::string& results, const Workspace& workspace, const Action& action) {
+    const auto start = action.offset + action.page * action.limit;
+    const auto file = workspace.read(action.argument, start, action.limit);
+    append_read_result(results, action, file.content);
+    if (start != 0 || file.next_offset) {
+        append_escaped(results, std::format("Read page for {} at byte offset {}.\n", quote(action.argument), start));
+    }
+    if (file.next_offset) {
+        results += std::format("For the next page, use size=\"{}\" offset=\"{}\" after the same quoted path.\n",
+                               action.limit, *file.next_offset);
+    }
+}
+
 struct Step {
     std::string thoughts;
     std::string results;
+    std::set<fs::path> default_reads;
 };
 
 std::string request_context(const Workspace& workspace, std::string_view task, const Step& previous) {
@@ -488,6 +506,18 @@ std::string request_context(const Workspace& workspace, std::string_view task, c
         append_block(context, "THOUGHT", previous.thoughts);
     }
     context += previous.results;
+    for (const auto& path : workspace.recent_control_files()) {
+        if (previous.default_reads.contains(path)) {
+            continue;
+        }
+        throw_if_interrupted();
+        const Action read{Kind::read, path.string(), {}};
+        try {
+            append_file_read(context, workspace, read);
+        } catch (const std::system_error& error) {
+            append_read_result(context, read, std::format("Action failed: {}\n", error.what()));
+        }
+    }
     for (const auto& channel : work_channels) {
         std::string files;
         for (const auto& path : workspace.inventory(channel)) {
@@ -534,16 +564,9 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
         break;
     case Kind::read: {
         print_action(output, "READ", action.argument);
-        const auto start = action.offset + action.page * action.limit;
-        const auto file = workspace.read(action.argument, start, action.limit);
-        append_read_result(next.results, action, file.content);
-        if (start != 0 || file.next_offset) {
-            append_escaped(next.results, std::format("Read page for {} at byte offset {}.\n",
-                                                    quote(action.argument), start));
-        }
-        if (file.next_offset) {
-            next.results += std::format("For the next page, use size=\"{}\" offset=\"{}\" after the same quoted path.\n",
-                                        action.limit, *file.next_offset);
+        append_file_read(next.results, workspace, action);
+        if (action.offset == 0 && action.page == 0 && action.limit == default_read_bytes) {
+            next.default_reads.insert(fs::path(action.argument).lexically_normal());
         }
         break;
     }
@@ -588,16 +611,41 @@ void perform(const Workspace& workspace, const Action& action, Step& next, std::
     }
 }
 
+void wait_for_request_slot() {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto interval = std::chrono::milliseconds{100};
+    static std::mutex mutex;
+    static Clock::time_point next_start{};
+    const std::lock_guard lock(mutex);
+    std::this_thread::sleep_until(next_start);
+    throw_if_interrupted();
+    next_start = Clock::now() + interval;
+}
+
 std::string request_reply(const Workspace& workspace, const Inference& infer, std::string_view request,
-                          std::ostream& errors, bool verbose) {
+                          std::ostream& errors, bool verbose, const LoginRecovery& recover_login) {
     constexpr int max_attempts = 3;
-    for (int attempt = 1;; ++attempt) {
+    int attempt = 1;
+    bool login_reloaded = false;
+    for (;;) {
         throw_if_interrupted();
         if (verbose) {
             workspace.append(".work/.verbose", std::format("//////////////////// REQ:\n{}\n{}", instructions, request));
         }
+        wait_for_request_slot();
         try {
             return infer(instructions, request);
+        } catch (const AuthenticationError& error) {
+            if (!login_reloaded) {
+                login_reloaded = true;
+                errors << "my: HTTP 401. Reloading the shared Codex login and retrying in 1s.\n" << std::flush;
+                std::this_thread::sleep_for(std::chrono::seconds{1});
+                continue;
+            }
+            if (!recover_login) {
+                throw;
+            }
+            recover_login(error);
         } catch (const TransientResponseError& error) {
             if (attempt == max_attempts) {
                 throw std::runtime_error(std::format("{} after {} attempts", error.what(), attempt));
@@ -605,6 +653,7 @@ std::string request_reply(const Workspace& workspace, const Inference& infer, st
             const auto delay = std::chrono::seconds{attempt};
             errors << std::format("my: {}. Retrying in {}s (attempt {}/{}).\n",
                                   error.what(), delay.count(), attempt + 1, max_attempts) << std::flush;
+            ++attempt;
             const auto deadline = std::chrono::steady_clock::now() + delay;
             while (std::chrono::steady_clock::now() < deadline) {
                 throw_if_interrupted();
@@ -617,8 +666,8 @@ std::string request_reply(const Workspace& workspace, const Inference& infer, st
 }  // namespace
 
 void run_task(const Workspace& workspace, const Inference& infer, const std::string& task,
-              std::ostream& output, std::ostream& errors, bool verbose) {
-    constexpr int maximum_steps = 128;
+              std::ostream& output, std::ostream& errors, bool verbose, const LoginRecovery& recover_login) {
+    constexpr int maximum_steps = 1024;
     throw_if_interrupted();
     workspace.record("user", task);
     Step previous;
@@ -627,10 +676,7 @@ void run_task(const Workspace& workspace, const Inference& infer, const std::str
         std::string correction;
         std::vector<Action> actions;
         for (int retry = 0; actions.empty(); ++retry) {
-            if (step != 0 || retry != 0) {
-                std::this_thread::sleep_for(std::chrono::seconds{1});
-            }
-            const auto reply = request_reply(workspace, infer, context + correction, errors, verbose);
+            const auto reply = request_reply(workspace, infer, context + correction, errors, verbose, recover_login);
             if (verbose) {
                 workspace.append(".work/.verbose", std::format("//////////////////// RESP:\n{}{}", reply,
                                                                 reply.ends_with('\n') ? "" : "\n"));

@@ -14,8 +14,9 @@
 5. In each request assistent shortly explains the model that working channels are represented by folders: .work/{control,code,knowledge,logs}, and model gives name
 to each file according to it's content/purpose, but precedes name with current time to order files in time easily
 6. By default assistent encodes lists of last (fresh) 100 files from each of .work/{control,code,knowledge,logs} folder just to let model to know what we have
-7. Save each user message, SAY and THOUGHT in .work/control/ with a timestamp and a filename preview of up to 40 words, subject to the filesystem filename limit.
+7. Save each user message, SAY and THOUGHT as a separate .md file in .work/control/ with a timestamp and a filename preview of up to 40 words, subject to the filesystem filename limit.
 Send only the last user command to the model as the current task.
+Include the latest ten user messages, including the current one, all intervening saved thoughts, and the latest saved assistant reply as READ results in every request.
 8. Explanation to the model should say that each answer from the model should give the next intro message to same model for next loop request, if current command is not yield
 9. Use current .codex/ credentials and codex's adress to MCP server to work 100% as codex access MCP for each request to the model
-10. Always use gpt-6.2-sol from "my" C++ assistent
+10. Use gpt-6.3-astra by default and allow --model NAME to select another model for the session.
